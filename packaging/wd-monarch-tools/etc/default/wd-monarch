@@ -1,0 +1,7 @@
+# Settings of the wd-monarch-tools package.
+
+# yes: when the u-boot-wd-monarch package is installed or upgraded, write the new U-Boot to
+# the internal disk at once (wd-update-uboot).  no: only print a reminder to run
+# "sudo wd-update-uboot".  The update keeps the previous U-Boot until the new one is written
+# and checked, and WD's boot loader starts from the USB stick if both fail.
+UBOOT_AUTO_UPDATE=no

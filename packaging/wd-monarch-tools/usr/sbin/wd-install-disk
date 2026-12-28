@@ -1,0 +1,121 @@
+#!/bin/bash
+# Install this Debian from the USB stick to the internal SATA disk.  ERASES THE DISK.
+#   wd-install-disk                ask, then install
+#   wd-install-disk --from-stick   no question: started by wd-install.service, because the
+#                                  stick was written with "write-usb.sh --installer"
+# Layout (GPT):
+#   1 FW_TABLE  sectors 34-2047  the table that WD's boot loader reads from byte 0x4400
+#   2 WD_UBOOT  64 MiB           our U-Boot, its device tree and a dummy rootfs (2 slots)
+#   3 boot      512 MiB ext4     /boot: kernel, dtbs, extlinux.conf (read by our U-Boot)
+#   4 root      32 GiB ext4      /
+#   5 swap      2 GiB
+#   6 home      the rest, ext4   /home
+set -euo pipefail
+LOG=/boot/firmware/install.log
+AUTO=0; [ "${1:-}" = --from-stick ] && AUTO=1
+say() { echo "wd-install: $*"; }
+die() { say "ERROR: $*"; [ $AUTO = 1 ] && { say "nothing more is done; the box stays on"; }; exit 1; }
+[ "$(id -u)" = 0 ] || die "run it as root (sudo)"
+exec > >(tee -a "$LOG") 2>&1
+say "started $(date)"
+
+# The stick: the disk that holds /.  The target: the only SATA disk, never the stick.
+SRC=$(lsblk -no PKNAME "$(findmnt -no SOURCE /)")
+mapfile -t SATA < <(lsblk -dnpo NAME,TRAN | awk '$2=="sata"{print $1}')
+[ ${#SATA[@]} = 1 ] || die "expected one SATA disk, found ${#SATA[@]}: ${SATA[*]:-none}"
+DISK=${SATA[0]}
+[ "/dev/$SRC" != "$DISK" ] || die "$DISK holds the running system"
+lsblk -no TRAN "/dev/$SRC" | grep -qx usb || die "the running system is not on a USB stick"
+SIZE=$(blockdev --getsize64 "$DISK")
+GIB=$((SIZE / 1024 / 1024 / 1024))
+[ $GIB -ge 8 ] || die "$DISK is only $GIB GiB"
+ROOT_G=32; SWAP_G=2
+[ $GIB -ge 64 ] || { ROOT_G=$((GIB / 2)); SWAP_G=1; }
+[ -s /usr/lib/u-boot/wd_monarch/u-boot.bin ] || die "the package u-boot-wd-monarch is not installed"
+say "target: $DISK, $(lsblk -dno MODEL "$DISK"), $GIB GiB; layout / ${ROOT_G}G, swap ${SWAP_G}G, /home the rest"
+if [ $AUTO = 1 ]; then
+	# Do it only once, even if the stick is left in.
+	rm /boot/firmware/install-to-disk; sync
+	say "erasing $DISK in 30 seconds; to stop: unplug the power now"
+	sleep 30
+else
+	lsblk -o NAME,SIZE,MODEL,FSTYPE,LABEL,MOUNTPOINTS "$DISK"
+	read -rp "This ERASES everything on $DISK. Type ERASE to continue: " a
+	[ "$a" = ERASE ] || die "stopped, nothing was changed"
+fi
+
+if findmnt -rno SOURCE | grep -q "^$DISK"; then die "a partition of $DISK is mounted"; fi
+swapoff -a || true
+say "partitioning"
+wipefs -aq "$DISK"
+# the old tables, also the backup GPT at the end
+dd if=/dev/zero of="$DISK" bs=1M count=4 conv=fsync status=none
+dd if=/dev/zero of="$DISK" bs=1M seek=$((SIZE / 1048576 - 4)) count=4 conv=fsync status=none
+sfdisk -q --wipe always "$DISK" <<X
+label: gpt
+first-lba: 34
+start=34, size=2014, type=8DA63339-0007-60C0-C436-083AC8230908, name=FW_TABLE
+start=2048, size=64MiB, type=8DA63339-0007-60C0-C436-083AC8230908, name=WD_UBOOT
+size=512MiB, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=boot, attrs=LegacyBIOSBootable
+size=${ROOT_G}GiB, type=B921B045-1DF0-41C3-AF44-4C6F280D3FAE, name=root
+size=${SWAP_G}GiB, type=0657FD6D-A4AB-43C4-84E5-0933C84B4F4F, name=swap
+type=933AC7E1-2EB4-4F13-B844-0E14E2AEF915, name=home
+X
+udevadm settle
+P=$DISK; [[ $DISK =~ [0-9]$ ]] && P=${DISK}p
+[ "$(cat /sys/class/block/"${P#/dev/}"1/start)" = 34 ] || die "partition 1 does not start at sector 34"
+say "writing the boot loader table and our U-Boot"
+wd-update-uboot --disk "$DISK" --force || die "writing U-Boot failed"
+say "making file systems"
+mkfs.ext4 -qF -L boot "${P}3"
+mkfs.ext4 -qF -L root "${P}4"
+mkswap -q -L swap "${P}5"
+mkfs.ext4 -qF -L home -m 0 "${P}6"
+
+say "copying the system (a few minutes)"
+T=/mnt/wd-install S=/mnt/wd-install-src
+mkdir -p $T $S
+cleanup() { umount -R $T 2>/dev/null || true; umount $S 2>/dev/null || true; }
+trap cleanup EXIT
+mount --bind / $S
+# no later mount may show up in $S (/ is a shared mount)
+mount --make-private $S
+mount "${P}4" $T
+mkdir -p $T/boot $T/home
+mount "${P}3" $T/boot
+mount "${P}6" $T/home
+# Exit status 1 of the reading tar only means that a file (a log) changed while it was read.
+set +e
+tar -C $S --numeric-owner --xattrs --acls --warning=no-file-changed --warning=no-file-removed \
+	--exclude=./var/log/journal/* --exclude=./tmp/* --exclude=./var/tmp/* --exclude=./mnt/* \
+	-cpf - . | tar -C $T --numeric-owner --xattrs --acls --warning=no-timestamp -xpf -
+r=("${PIPESTATUS[@]}")
+set -e
+[ "${r[0]}" -le 1 ] && [ "${r[1]}" = 0 ] || die "copying failed (tar ${r[*]})"
+rmdir $T/boot/firmware 2>/dev/null || true
+
+say "configuring the installed system"
+puuid() { blkid -s PARTUUID -o value "$1"; }
+cat > $T/etc/fstab <<X
+PARTUUID=$(puuid ${P}4)  /      ext4  defaults,noatime  0 1
+PARTUUID=$(puuid ${P}3)  /boot  ext4  defaults,noatime  0 2
+PARTUUID=$(puuid ${P}6)  /home  ext4  defaults,noatime  0 2
+PARTUUID=$(puuid ${P}5)  none   swap  sw                0 0
+X
+: > $T/etc/machine-id
+rm -f $T/var/lib/dbus/machine-id $T/etc/ssh/ssh_host_*
+rm -f $T/etc/systemd/system/multi-user.target.wants/wd-install.service $T/etc/systemd/system/*/wd-install.service
+rm -rf $T/var/log/journal/*
+for d in dev proc sys; do mount --bind /$d $T/$d; done
+ROOT_PARTUUID=$(puuid ${P}4) BOOT_DIR=/boot chroot $T /usr/sbin/wd-update-boot
+for d in dev proc sys; do umount $T/$d; done
+sync
+cleanup; trap - EXIT
+say "done $(date)"
+if [ $AUTO = 1 ]; then
+	say "powering off.  Remove the stick, then start the box normally (no button)."
+	sync
+	systemctl poweroff
+else
+	say "Power off, remove the stick, then start the box normally (no button)."
+fi

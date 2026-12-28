@@ -1,0 +1,56 @@
+From 557835803edd0f5f00829e35e63a8bc75ca284da Mon Sep 17 00:00:00 2001
+From: wd-monarch port <wd-monarch@localhost>
+Date: Mon, 14 Dec 2026 22:55:17 +0200
+Subject: [PATCH 10/12] arm64: realtek: add an Image load offset for the stock
+ RTD1295 firmware
+
+---
+ arch/arm64/Kconfig.platforms | 15 +++++++++++++++
+ arch/arm64/kernel/head.S     |  4 ++++
+ 2 files changed, 19 insertions(+)
+
+diff --git a/arch/arm64/Kconfig.platforms b/arch/arm64/Kconfig.platforms
+index eb1772bc5..38b1ed437 100644
+--- a/arch/arm64/Kconfig.platforms
++++ b/arch/arm64/Kconfig.platforms
+@@ -349,6 +349,21 @@ config RTD129X_SMP
+ 	  "rtk-spin-table" enable method, so that Linux can start the
+ 	  secondary CPUs on these devices.
+ 
++config RTD129X_IMAGE_IN_PLACE
++	bool "Realtek RTD129x: run the Image at the address of the boot firmware"
++	depends on RTD129X_SMP
++	help
++	  The second stage of the stock RTD1295 boot firmware (U-Boot 2015.07)
++	  always moves the Image to <start of RAM> + text_offset, and it uses 0
++	  as the start of RAM.  The text_offset of Linux 5.10 and later is 0, so
++	  the Image overwrites the boot ROM area and U-Boot itself, and Linux
++	  does not start.
++
++	  Say Y to put 0x03000000 in the text_offset field of the Image header.
++	  This is the address that the firmware loads the Image to, so that the
++	  Image stays there.  Boot loaders that obey the arm64 boot protocol
++	  also accept this value.
++
+ config ARCH_RENESAS
+ 	bool "Renesas SoC Platforms"
+ 	help
+diff --git a/arch/arm64/kernel/head.S b/arch/arm64/kernel/head.S
+index 87a822e5c..17ab28ee8 100644
+--- a/arch/arm64/kernel/head.S
++++ b/arch/arm64/kernel/head.S
+@@ -60,7 +60,11 @@
+ 	 */
+ 	efi_signature_nop			// special NOP to identity as PE/COFF executable
+ 	b	primary_entry			// branch to kernel start, magic
++#ifdef CONFIG_RTD129X_IMAGE_IN_PLACE
++	.quad	0x03000000			// Image load offset from start of RAM, little-endian
++#else
+ 	.quad	0				// Image load offset from start of RAM, little-endian
++#endif
+ 	le64sym	_kernel_size_le			// Effective size of kernel image, little-endian
+ 	le64sym	_kernel_flags_le		// Informative flags, little-endian
+ 	.quad	0				// reserved
+-- 
+2.98.0
+

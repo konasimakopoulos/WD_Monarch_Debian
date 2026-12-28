@@ -1,0 +1,10 @@
+# build results and downloads
+/work/
+/out/
+/dl/
+/build.log
+# the repository output and, above all, the private signing key
+/repo/public/
+/repo/keys/
+# WD's binaries for the emulator (from WD's GPL package, not redistributed here)
+/test/emulator/stock/

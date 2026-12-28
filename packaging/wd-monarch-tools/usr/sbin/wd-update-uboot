@@ -1,0 +1,70 @@
+#!/bin/bash
+# Write our U-Boot to the internal disk, with the firmware table that WD's boot loader reads.
+#   wd-update-uboot [--disk /dev/sdX] [--force]
+# The disk must have the layout that wd-install-disk makes: partition 1 FW_TABLE (sector 34),
+# partition 2 WD_UBOOT.  Partition 2 has two 32 MiB slots.  The new images go to the slot that
+# the table does not use, are read back and checked, and only then the table is switched to
+# them.  If the power fails before that, the old U-Boot still starts.
+# It never writes to the SPI flash or the eMMC.
+set -euo pipefail
+LIB=/usr/lib/u-boot/wd_monarch
+TOOL=/usr/lib/wd-monarch/wdfwtable.py
+DTB=realtek/rtd1295-wd-monarch.dtb
+DISK="" FORCE=0
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--disk) DISK=$2; shift 2 ;;
+	--force) FORCE=1; shift ;;
+	*) echo "usage: wd-update-uboot [--disk /dev/sdX] [--force]" >&2; exit 2 ;;
+	esac
+done
+say() { echo "wd-update-uboot: $*"; }
+die() { say "ERROR: $*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || die "run it as root (sudo)"
+[ -s $LIB/u-boot.bin ] || die "$LIB/u-boot.bin is missing (package u-boot-wd-monarch)"
+if [ -z "$DISK" ]; then
+	DISK=/dev/$(lsblk -no PKNAME "$(findmnt -no SOURCE /)")
+	[ "$(lsblk -dno TRAN "$DISK")" = sata ] || die "/ is not on the internal disk; give --disk"
+fi
+[ -b "$DISK" ] || [ -f "$DISK" ] || die "$DISK is not a disk"
+# partitions 1 and 2 from the GPT (this works on a disk and on an image file)
+read -r S1 N1 S2 Z2 N2 < <(sfdisk -J "$DISK" | python3 -c '
+import json, sys
+p = json.load(sys.stdin)["partitiontable"]["partitions"]
+print(p[0]["start"], p[0].get("name", "-"), p[1]["start"], p[1]["size"], p[1].get("name", "-"))' 2>/dev/null) || true
+[ "${S1:-}" = 34 ] && [ "${N1:-}" = FW_TABLE ] && [ "${N2:-}" = WD_UBOOT ] ||
+	die "$DISK does not have the layout of wd-install-disk (1 FW_TABLE at sector 34, 2 WD_UBOOT)"
+P1=$((S1 * 512)) P2=$((S2 * 512)) P2SIZE=$((Z2 * 512))
+SLOT=$((32 * 1024 * 1024))
+[ $P2SIZE -ge $((2 * SLOT)) ] || die "partition 2 is smaller than 64 MiB"
+# after flush (which drops the cache of a disk) reads come from the disk itself
+rd() { dd if="$DISK" bs=1M iflag=skip_bytes,count_bytes skip="$1" count="$2" status=none; }
+wr() { dd if="$1" of="$DISK" bs=1M oflag=seek_bytes seek="$2" conv=fsync,notrunc status=none; }
+flush() { [ -b "$DISK" ] && blockdev --flushbufs "$DISK" || sync; }
+
+# the device tree for WD's second-stage U-Boot: the newest kernel's, with room to grow
+K=$(ls /usr/lib/ | sed -n 's/^linux-image-//p' | sort -V | tail -1)
+[ -n "$K" ] && [ -f /usr/lib/linux-image-$K/$DTB ] || die "no installed kernel has $DTB"
+W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
+dtc -q -I dtb -O dtb -p 8192 -o "$W/dtb" /usr/lib/linux-image-$K/$DTB
+printf 'not used, but the stock firmware wants this file\n' > "$W/rootfs"
+truncate -s 4096 "$W/rootfs"
+
+CUR=$(python3 $TOOL kernel-offset "$DISK")
+if [ "$CUR" = $P2 ]; then NEWOFF=$((P2 + SLOT)); else NEWOFF=$P2; fi
+if [ -n "$CUR" ] && [ $FORCE = 0 ] && cmp -s $LIB/u-boot.bin <(rd "$CUR" "$(stat -c %s $LIB/u-boot.bin)"); then
+	say "$DISK already has this U-Boot ($(dpkg-query -Wf '${Version}' u-boot-wd-monarch 2>/dev/null || echo ?)); --force writes it again"
+	exit 0
+fi
+python3 $TOOL make "$W/table" "$W/images" $NEWOFF $LIB/u-boot.bin "$W/dtb" "$W/rootfs" >/dev/null
+say "writing U-Boot to $DISK partition 2, slot $(((NEWOFF - P2) / SLOT))"
+wr "$W/images" $NEWOFF
+flush
+cmp "$W/images" <(rd $NEWOFF "$(stat -c %s "$W/images")") ||
+	die "the images read back are not what was written; the table was not changed"
+say "switching the firmware table to it"
+wr "$W/table" $P1
+flush
+cmp "$W/table" <(rd $P1 "$(stat -c %s "$W/table")") || die "the table read back is not what was written"
+python3 $TOOL check "$DISK" | grep -q 'CHECKSUM FAILS' && die "the check of the disk fails"
+say "done; the next start uses the new U-Boot"

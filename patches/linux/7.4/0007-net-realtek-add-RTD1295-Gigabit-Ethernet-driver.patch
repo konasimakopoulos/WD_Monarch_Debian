@@ -1,0 +1,1549 @@
+From bf10686a29efeccef6540379af46916fea303bfd Mon Sep 17 00:00:00 2001
+From: wd-monarch port <wd-monarch@localhost>
+Date: Mon, 14 Dec 2026 22:41:02 +0200
+Subject: [PATCH 07/12] net: realtek: add RTD1295 Gigabit Ethernet driver
+
+---
+ drivers/net/ethernet/realtek/Kconfig    |   17 +-
+ drivers/net/ethernet/realtek/Makefile   |    1 +
+ drivers/net/ethernet/realtek/r8169soc.c | 1483 +++++++++++++++++++++++
+ 3 files changed, 1500 insertions(+), 1 deletion(-)
+ create mode 100644 drivers/net/ethernet/realtek/r8169soc.c
+
+diff --git a/drivers/net/ethernet/realtek/Kconfig b/drivers/net/ethernet/realtek/Kconfig
+index 9b0f4f963..4ed584b02 100644
+--- a/drivers/net/ethernet/realtek/Kconfig
++++ b/drivers/net/ethernet/realtek/Kconfig
+@@ -6,7 +6,7 @@
+ config NET_VENDOR_REALTEK
+ 	bool "Realtek devices"
+ 	default y
+-	depends on PCI
++	depends on PCI || ARCH_REALTEK || COMPILE_TEST
+ 	help
+ 	  If you have a network (Ethernet) card belonging to this class, say Y.
+ 
+@@ -107,6 +107,21 @@ config R8169_LEDS
+ 	  Optional support for controlling the NIC LED's with the netdev
+ 	  LED trigger.
+ 
++config R8169SOC
++	tristate "Realtek RTD1295 Gigabit Ethernet support"
++	depends on ARCH_REALTEK || COMPILE_TEST
++	depends on OF && HAS_IOMEM
++	select CRC32
++	select MFD_SYSCON
++	select MII
++	help
++	  Say Y here if you have a Realtek RTD1293, RTD1295 or RTD1296 SoC
++	  and use its Gigabit Ethernet controller with the embedded PHY, for
++	  example in a Western Digital My Cloud Home.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called r8169soc.
++
+ config RTASE
+ 	tristate "Realtek Automotive Switch 9054/9068/9072/9075/9068/9071 PCIe Interface support"
+ 	depends on PCI
+diff --git a/drivers/net/ethernet/realtek/Makefile b/drivers/net/ethernet/realtek/Makefile
+index 12a9c399f..4eba5459f 100644
+--- a/drivers/net/ethernet/realtek/Makefile
++++ b/drivers/net/ethernet/realtek/Makefile
+@@ -8,4 +8,5 @@ obj-$(CONFIG_8139TOO) += 8139too.o
+ r8169-y += r8169_main.o r8169_firmware.o r8169_phy_config.o
+ r8169-$(CONFIG_R8169_LEDS) += r8169_leds.o
+ obj-$(CONFIG_R8169) += r8169.o
++obj-$(CONFIG_R8169SOC) += r8169soc.o
+ obj-$(CONFIG_RTASE) += rtase/
+diff --git a/drivers/net/ethernet/realtek/r8169soc.c b/drivers/net/ethernet/realtek/r8169soc.c
+new file mode 100644
+index 000000000..c0ecc81e8
+--- /dev/null
++++ b/drivers/net/ethernet/realtek/r8169soc.c
+@@ -0,0 +1,1483 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Realtek RTD1295 Gigabit Ethernet driver
++ *
++ * The MAC is related to the RTL8168G, but it is an SoC device without PCI.  It
++ * has an embedded PHY.  The RGMII ports of other RTD129x boards, Wake-on-LAN
++ * and suspend are not supported.
++ *
++ * Based on r8169soc.c from the Realtek / Western Digital 4.9 kernel, which is
++ * based on r8169.c:
++ * Copyright (c) 2002 ShuChen <shuchen@realtek.com.tw>
++ * Copyright (c) 2003 - 2007 Francois Romieu <romieu@fr.zoreil.com>
++ * Copyright (c) a lot of people too. Please respect their work.
++ */
++
++#include <linux/bits.h>
++#include <linux/clk.h>
++#include <linux/crc32.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/etherdevice.h>
++#include <linux/ethtool.h>
++#include <linux/gpio/consumer.h>
++#include <linux/if_vlan.h>
++#include <linux/interrupt.h>
++#include <linux/iopoll.h>
++#include <linux/ip.h>
++#include <linux/mfd/syscon.h>
++#include <linux/mii.h>
++#include <linux/module.h>
++#include <linux/netdevice.h>
++#include <linux/of.h>
++#include <linux/of_net.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/reset.h>
++#include <linux/rtnetlink.h>
++#include <linux/workqueue.h>
++
++#define DRV_NAME		"r8169soc"
++
++#define NUM_TX_DESC		1024
++#define NUM_RX_DESC		1024
++#define TX_RING_BYTES		(NUM_TX_DESC * sizeof(struct rtl_desc))
++#define RX_RING_BYTES		(NUM_RX_DESC * sizeof(struct rtl_desc))
++#define RX_BUF_SIZE		2048
++#define RX_MAX_FRAME		(ETH_DATA_LEN + VLAN_ETH_HLEN + ETH_FCS_LEN + 1)
++#define TX_TIMEOUT		(6 * HZ)
++#define TSO_MAX_SIZE		32000
++#define TSO_MAX_SEGS		24
++#define MC_FILTER_LIMIT		32
++
++/* MAC registers */
++#define MAC0			0x00
++#define MAC4			0x04
++#define MAR0			0x08
++#define LEDSEL			0x18
++#define EEE_LED			0x1b
++#define TX_DESC_ADDR_LOW	0x20
++#define TX_DESC_ADDR_HIGH	0x24
++#define CHIP_CMD		0x37
++#define  CMD_STOP_REQ		BIT(7)
++#define  CMD_RESET		BIT(4)
++#define  CMD_RX_ENB		BIT(3)
++#define  CMD_TX_ENB		BIT(2)
++#define TX_POLL			0x38
++#define  TX_POLL_NPQ		BIT(6)
++#define INTR_MASK		0x3c
++#define INTR_STATUS		0x3e
++#define  INTR_SYS_ERR		BIT(15)
++#define  INTR_LINK_CHG		BIT(5)
++#define  INTR_RX_OVERFLOW	BIT(4)
++#define  INTR_TX_ERR		BIT(3)
++#define  INTR_TX_OK		BIT(2)
++#define  INTR_RX_ERR		BIT(1)
++#define  INTR_RX_OK		BIT(0)
++#define  INTR_ALL		(INTR_SYS_ERR | INTR_LINK_CHG | INTR_RX_OVERFLOW | \
++				 INTR_TX_ERR | INTR_TX_OK | INTR_RX_ERR | INTR_RX_OK)
++#define TX_CONFIG		0x40
++#define  TX_CONFIG_EMPTY	BIT(11)
++#define  TX_CONFIG_AUTO_FIFO	BIT(7)
++#define  TX_CONFIG_DMA_IFG	(4 << 8 | 3 << 24)
++#define RX_CONFIG		0x44
++#define  RX_CONFIG_BASE		(BIT(11) | 3 << 8)	/* early off, DMA burst */
++#define  RX_ACCEPT_BROADCAST	BIT(3)
++#define  RX_ACCEPT_MULTICAST	BIT(2)
++#define  RX_ACCEPT_MY_PHYS	BIT(1)
++#define  RX_ACCEPT_ALL_PHYS	BIT(0)
++#define CFG9346			0x50
++#define  CFG9346_LOCK		0x00
++#define  CFG9346_UNLOCK		0xc0
++#define CONFIG1			0x52
++#define  CONFIG1_PM_ENABLE	BIT(0)
++#define CONFIG2			0x53
++#define  CONFIG2_CLKREQ_EN	BIT(7)
++#define CONFIG3			0x54
++#define  CONFIG3_MAGIC_PACKET	BIT(5)
++#define CONFIG5			0x56
++#define  CONFIG5_PME_STATUS	BIT(0)
++#define  CONFIG5_ASPM_EN	BIT(0)
++#define MULTI_INTR		0x5c
++#define PHYAR			0x60
++#define  PHYAR_FLAG		BIT(31)
++#define CSIDR			0x64
++#define CSIAR			0x68
++#define  CSIAR_FLAG		BIT(31)
++#define  CSIAR_BYTE_ENABLE	(0xf << 12)
++#define PHY_STATUS		0x6c
++#define  PHY_STATUS_1000M	BIT(4)
++#define  PHY_STATUS_100M	BIT(3)
++#define  PHY_STATUS_LINK	BIT(1)
++#define  PHY_STATUS_FULL_DUP	BIT(0)
++#define ERIDR			0x70
++#define ERIAR			0x74
++#define  ERIAR_FLAG		BIT(31)
++#define  ERIAR_MASK_0001	(0x1 << 12)
++#define  ERIAR_MASK_0011	(0x3 << 12)
++#define  ERIAR_MASK_0101	(0x5 << 12)
++#define  ERIAR_MASK_1111	(0xf << 12)
++#define OCPDR			0xb0
++#define  OCPDR_WRITE		BIT(31)
++#define MCU			0xd3
++#define  MCU_NOW_IS_OOB		BIT(7)
++#define  MCU_RXTX_EMPTY		(BIT(5) | BIT(4))
++#define  MCU_LINK_LIST_RDY	BIT(1)
++#define  MCU_DIS_CLROOB		BIT(0)
++#define RX_MAX_SIZE		0xda
++#define CPLUS_CMD		0xe0
++#define  CPLUS_PKT_CNTR_DIS	BIT(7)
++#define  CPLUS_RX_VLAN		BIT(6)
++#define  CPLUS_RX_CHKSUM	BIT(5)
++#define  CPLUS_INTT_1		BIT(0)
++#define INTR_MITIGATE		0xe2
++#define RX_DESC_ADDR_LOW	0xe4
++#define RX_DESC_ADDR_HIGH	0xe8
++#define MAX_TX_PACKET_SIZE	0xec	/* unit of 128 bytes */
++#define MISC			0xf0
++#define  MISC_RXDV_GATED_EN	BIT(19)
++
++/* registers in the ISO block */
++#define ISO_PWRCUT_ETN		0x5c
++#define  ISO_PHY_ADDR_MASK	GENMASK(20, 16)
++#define  ISO_PHY_ADDR		(1 << 16)
++#define ISO_ETN_TESTIO		0x60
++#define  ISO_ETN_BYPASS		BIT(1)
++#define ISO_MUXPAD1		0x314
++#define  ISO_MUXPAD1_GPIO30	GENMASK(19, 18)
++#define ISO_ETN_DBUS_CTRL	0xfc0
++#define  ISO_ETN_DBUS_CG	BIT(0)
++
++#define SB2_CHIP_REV		0x204
++#define  SB2_CHIP_REV_B00	0x00020000
++
++/* descriptor bits */
++#define DESC_OWN		BIT(31)
++#define DESC_RING_END		BIT(30)
++#define DESC_FIRST_FRAG		BIT(29)
++#define DESC_LAST_FRAG		BIT(28)
++#define TXD1_LSO		BIT(27)
++#define TXD2_UDP_CS		BIT(31)
++#define TXD2_TCP_CS		BIT(30)
++#define TXD2_IP_CS		BIT(29)
++#define TXD2_MSS_SHIFT		18
++#define TXD2_MSS_MAX		0x7ff
++#define TXD2_VLAN_TAG		BIT(17)
++#define RXD1_RWT		BIT(22)
++#define RXD1_RES		BIT(21)
++#define RXD1_RUNT		BIT(20)
++#define RXD1_CRC		BIT(19)
++#define RXD1_PROTO_MASK		GENMASK(18, 17)
++#define RXD1_PROTO_UDP		BIT(18)
++#define RXD1_PROTO_TCP		BIT(17)
++#define RXD1_UDP_FAIL		BIT(15)
++#define RXD1_TCP_FAIL		BIT(14)
++#define RXD1_LEN_MASK		GENMASK(13, 0)
++#define RXD2_VLAN_TAG		BIT(16)
++
++struct rtl_desc {
++	__le32 opts1;
++	__le32 opts2;
++	__le64 addr;
++};
++
++struct rtl_tx_info {
++	struct sk_buff *skb;
++	u32 len;
++};
++
++struct rtl_soc {
++	void __iomem *mmio;
++	struct net_device *dev;
++	struct device *d;
++	struct napi_struct napi;
++	struct regmap *iso;
++	struct clk_bulk_data clks[2];
++	struct reset_control *rst_gmac;
++	struct reset_control *rst_gphy;
++	struct gpio_desc *led_100m;	/* optional LED for 100 Mbps links */
++	struct mii_if_info mii;
++	struct work_struct link_work;
++	struct work_struct reset_work;
++	u32 led_cfg;
++	bool is_b00;
++
++	struct rtl_desc *tx_ring;
++	struct rtl_desc *rx_ring;
++	dma_addr_t tx_ring_dma;
++	dma_addr_t rx_ring_dma;
++	unsigned int cur_tx;
++	unsigned int dirty_tx;
++	unsigned int cur_rx;
++	struct rtl_tx_info tx_info[NUM_TX_DESC];
++	void *rx_buf[NUM_RX_DESC];
++	dma_addr_t rx_dma[NUM_RX_DESC];
++};
++
++#define R8(tp, reg)		readb((tp)->mmio + (reg))
++#define R16(tp, reg)		readw((tp)->mmio + (reg))
++#define R32(tp, reg)		readl((tp)->mmio + (reg))
++#define W8(tp, reg, val)	writeb(val, (tp)->mmio + (reg))
++#define W16(tp, reg, val)	writew(val, (tp)->mmio + (reg))
++#define W32(tp, reg, val)	writel(val, (tp)->mmio + (reg))
++
++#define rtl_poll8(tp, reg, val, cond, delay, num)			\
++	readb_poll_timeout_atomic((tp)->mmio + (reg), val, cond, delay,	\
++				  (delay) * (num))
++#define rtl_poll32(tp, reg, val, cond, delay, num)			\
++	readl_poll_timeout_atomic((tp)->mmio + (reg), val, cond, delay,	\
++				  (delay) * (num))
++
++/* ---------------------------------------------------------------------- */
++/* Indirect registers.  All callers hold the RTNL, or run in probe. */
++
++static void rtl_ocp_write(struct rtl_soc *tp, u32 reg, u16 val)
++{
++	W32(tp, OCPDR, OCPDR_WRITE | (reg >> 1) << 16 | val);
++}
++
++static u16 rtl_ocp_read(struct rtl_soc *tp, u32 reg)
++{
++	W32(tp, OCPDR, (reg >> 1) << 16);
++
++	return R32(tp, OCPDR) & 0xffff;
++}
++
++static void rtl_ocp_modify(struct rtl_soc *tp, u32 reg, u16 clear, u16 set)
++{
++	rtl_ocp_write(tp, reg, (rtl_ocp_read(tp, reg) & ~clear) | set);
++}
++
++static void rtl_eri_write(struct rtl_soc *tp, u32 addr, u32 mask, u32 val)
++{
++	u32 tmp;
++
++	W32(tp, ERIDR, val);
++	W32(tp, ERIAR, ERIAR_FLAG | mask | addr);
++	rtl_poll32(tp, ERIAR, tmp, !(tmp & ERIAR_FLAG), 100, 100);
++}
++
++static u32 rtl_eri_read(struct rtl_soc *tp, u32 addr)
++{
++	u32 tmp;
++
++	W32(tp, ERIAR, ERIAR_MASK_1111 | addr);
++	if (rtl_poll32(tp, ERIAR, tmp, tmp & ERIAR_FLAG, 100, 100))
++		return ~0;
++
++	return R32(tp, ERIDR);
++}
++
++static void rtl_eri_modify(struct rtl_soc *tp, u32 addr, u32 mask, u32 clear,
++			   u32 set)
++{
++	rtl_eri_write(tp, addr, mask, (rtl_eri_read(tp, addr) & ~clear) | set);
++}
++
++static void rtl_csi_modify(struct rtl_soc *tp, u32 addr, u32 clear, u32 set)
++{
++	u32 tmp, val;
++
++	W32(tp, CSIAR, CSIAR_BYTE_ENABLE | addr);
++	if (rtl_poll32(tp, CSIAR, tmp, tmp & CSIAR_FLAG, 10, 100))
++		return;
++	val = R32(tp, CSIDR);
++
++	W32(tp, CSIDR, (val & ~clear) | set);
++	W32(tp, CSIAR, CSIAR_FLAG | CSIAR_BYTE_ENABLE | addr);
++	rtl_poll32(tp, CSIAR, tmp, !(tmp & CSIAR_FLAG), 10, 100);
++}
++
++/* ---------------------------------------------------------------------- */
++/* MDIO */
++
++/* The MCU also talks to the PHY.  Keep its interrupt off during an access. */
++#define OCP_PHY_INTR_MASK	0xfc1e
++#define OCP_PHY_INTR_BITS	(BIT(1) | BIT(11) | BIT(12))
++
++static void rtl_mdio_lock(struct rtl_soc *tp)
++{
++	rtl_ocp_modify(tp, OCP_PHY_INTR_MASK, OCP_PHY_INTR_BITS, 0);
++}
++
++static void rtl_mdio_unlock(struct rtl_soc *tp)
++{
++	rtl_ocp_modify(tp, OCP_PHY_INTR_MASK, 0, OCP_PHY_INTR_BITS);
++}
++
++static void __rtl_mdio_write(struct rtl_soc *tp, int reg, u16 val)
++{
++	u32 tmp;
++
++	W32(tp, PHYAR, PHYAR_FLAG | (reg & 0x1f) << 16 | val);
++	rtl_poll32(tp, PHYAR, tmp, !(tmp & PHYAR_FLAG), 25, 20);
++	/* The hardware needs 20 us before the next command. */
++	udelay(20);
++}
++
++static int __rtl_mdio_read(struct rtl_soc *tp, int reg)
++{
++	u32 tmp;
++	int ret;
++
++	W32(tp, PHYAR, (reg & 0x1f) << 16);
++	ret = rtl_poll32(tp, PHYAR, tmp, tmp & PHYAR_FLAG, 25, 20);
++	udelay(20);
++
++	return ret ? 0xffff : tmp & 0xffff;
++}
++
++static void rtl_phy_write(struct rtl_soc *tp, int page, int reg, u16 val)
++{
++	rtl_mdio_lock(tp);
++	__rtl_mdio_write(tp, 0x1f, page);
++	__rtl_mdio_write(tp, reg, val);
++	rtl_mdio_unlock(tp);
++}
++
++static int rtl_phy_read(struct rtl_soc *tp, int page, int reg)
++{
++	int val;
++
++	rtl_mdio_lock(tp);
++	__rtl_mdio_write(tp, 0x1f, page);
++	val = __rtl_mdio_read(tp, reg);
++	rtl_mdio_unlock(tp);
++
++	return val;
++}
++
++static void rtl_phy_modify(struct rtl_soc *tp, int page, int reg, u16 clear,
++			   u16 set)
++{
++	rtl_phy_write(tp, page, reg,
++		      (rtl_phy_read(tp, page, reg) & ~clear) | set);
++}
++
++static int rtl_mii_read(struct net_device *dev, int phy_id, int reg)
++{
++	return rtl_phy_read(netdev_priv(dev), 0, reg);
++}
++
++static void rtl_mii_write(struct net_device *dev, int phy_id, int reg, int val)
++{
++	rtl_phy_write(netdev_priv(dev), 0, reg, val);
++}
++
++/* ---------------------------------------------------------------------- */
++/* PHY */
++
++/* Firmware patch of the MAC MCU.  It is needed for Energy Efficient Ethernet. */
++static const u16 rtl_mcu_patch[] = {
++	0xe008, 0xe012, 0xe044, 0xe046, 0xe048, 0xe04a, 0xe04c, 0xe04e,
++	0x44e3, 0xc708, 0x75e0, 0x485d, 0x9de0, 0xc705, 0xc502, 0xbd00,
++	0x01ee, 0xe85a, 0xe000, 0xc72d, 0x76e0, 0x49ed, 0xf026, 0xc02a,
++	0x7400, 0xc526, 0xc228, 0x9aa0, 0x73a2, 0x49be, 0xf11e, 0xc324,
++	0x9ba2, 0x73a2, 0x49be, 0xf0fe, 0x73a2, 0x49be, 0xf1fe, 0x1a02,
++	0x49c9, 0xf003, 0x4821, 0xe002, 0x48a1, 0x73a2, 0x49be, 0xf10d,
++	0xc313, 0x9aa0, 0xc312, 0x9ba2, 0x73a2, 0x49be, 0xf0fe, 0x73a2,
++	0x49be, 0xf1fe, 0x48ed, 0x9ee0, 0xc602, 0xbe00, 0x0532, 0xde00,
++	0xe85a, 0xe086, 0x0a44, 0x801f, 0x8015, 0x0015, 0xc602, 0xbe00,
++	0x0000, 0xc602, 0xbe00, 0x0000, 0xc602, 0xbe00, 0x0000, 0xc602,
++	0xbe00, 0x0000, 0xc602, 0xbe00, 0x0000, 0xc602, 0xbe00, 0x0000,
++};
++
++static void rtl_mcu_patch_load(struct rtl_soc *tp)
++{
++	u32 reg;
++	int i;
++
++	/* disable the break points */
++	for (reg = 0xfc28; reg <= 0xfc36; reg += 2)
++		rtl_ocp_write(tp, reg, 0);
++	usleep_range(3000, 4000);
++
++	/* disable the base address */
++	rtl_ocp_write(tp, 0xfc26, 0);
++
++	for (i = 0; i < ARRAY_SIZE(rtl_mcu_patch); i++)
++		rtl_ocp_write(tp, 0xf800 + i * 2, rtl_mcu_patch[i]);
++
++	/* enable the base address and the break points */
++	rtl_ocp_write(tp, 0xfc26, 0x8000);
++	rtl_ocp_write(tp, 0xfc28, 0x01ed);
++	rtl_ocp_write(tp, 0xfc2a, 0x0531);
++
++	/* EEE and EEE+ MAC mode */
++	rtl_ocp_modify(tp, 0xe040, 0, BIT(1) | BIT(0));
++	rtl_ocp_modify(tp, 0xe080, 0, BIT(1));
++}
++
++static void rtl_phy_init(struct rtl_soc *tp)
++{
++	int i;
++
++	rtl_phy_modify(tp, 0, MII_BMCR, 0, BMCR_PDOWN);
++
++	rtl_mcu_patch_load(tp);
++
++	/* connect the MAC to the embedded PHY */
++	if (tp->is_b00)
++		rtl_ocp_modify(tp, 0xea34, BIT(1) | BIT(0), BIT(1));
++
++	W8(tp, MCU, R8(tp, MCU) | MCU_DIS_CLROOB);
++
++	/* power saving without a link (ALDPS), and EEE for 10 Mbps */
++	rtl_phy_modify(tp, 0xa43, 0x18, BIT(12) | BIT(1) | BIT(0), BIT(2));
++	rtl_phy_modify(tp, 0xa43, 0x19, 0, BIT(4));
++
++	W8(tp, MCU, R8(tp, MCU) & ~MCU_NOW_IS_OOB);
++
++	rtl_phy_modify(tp, 0, MII_BMCR, 0, BMCR_RESET);
++	for (i = 0; i < 100; i++) {
++		if (!(rtl_phy_read(tp, 0, MII_BMCR) & BMCR_RESET))
++			break;
++		usleep_range(1000, 1500);
++	}
++	if (i == 100)
++		netdev_warn(tp->dev, "PHY reset timeout\n");
++
++	rtl_phy_modify(tp, 0, MII_ADVERTISE, 0,
++		       ADVERTISE_ALL | ADVERTISE_PAUSE_CAP | ADVERTISE_PAUSE_ASYM);
++	rtl_phy_modify(tp, 0, MII_CTRL1000, 0,
++		       ADVERTISE_1000FULL | ADVERTISE_1000HALF);
++	rtl_phy_write(tp, 0, MII_BMCR, BMCR_ANENABLE | BMCR_ANRESTART);
++}
++
++/* ---------------------------------------------------------------------- */
++/* MAC */
++
++static void rtl_irq_disable_and_ack(struct rtl_soc *tp)
++{
++	W16(tp, INTR_MASK, 0);
++	W16(tp, INTR_STATUS, 0xffff);
++	R8(tp, CHIP_CMD);
++}
++
++static void rtl_chip_reset(struct rtl_soc *tp)
++{
++	u8 tmp;
++
++	W8(tp, CHIP_CMD, CMD_RESET);
++	if (rtl_poll8(tp, CHIP_CMD, tmp, !(tmp & CMD_RESET), 100, 100))
++		dev_warn(tp->d, "chip reset timeout\n");
++}
++
++/* Take the MAC back from the out-of-band (power saving) mode. */
++static void rtl_exit_oob(struct rtl_soc *tp)
++{
++	u32 tmp;
++	u8 mcu;
++
++	W32(tp, MISC, R32(tp, MISC) | MISC_RXDV_GATED_EN);
++
++	if (rtl_poll32(tp, TX_CONFIG, tmp, tmp & TX_CONFIG_EMPTY, 100, 42))
++		return;
++	if (rtl_poll8(tp, MCU, mcu,
++		      (mcu & MCU_RXTX_EMPTY) == MCU_RXTX_EMPTY, 100, 42))
++		return;
++
++	W8(tp, CHIP_CMD, R8(tp, CHIP_CMD) & ~(CMD_TX_ENB | CMD_RX_ENB));
++	usleep_range(1000, 1100);
++	W8(tp, MCU, R8(tp, MCU) & ~MCU_NOW_IS_OOB);
++
++	rtl_ocp_modify(tp, 0xe8de, BIT(14), 0);
++	if (rtl_poll8(tp, MCU, mcu, mcu & MCU_LINK_LIST_RDY, 100, 42))
++		return;
++
++	rtl_ocp_modify(tp, 0xe8de, 0, BIT(15));
++	rtl_poll8(tp, MCU, mcu, mcu & MCU_LINK_LIST_RDY, 100, 42);
++}
++
++static void rtl_hw_stop(struct rtl_soc *tp)
++{
++	u32 tmp;
++
++	rtl_irq_disable_and_ack(tp);
++
++	W32(tp, RX_CONFIG, RX_CONFIG_BASE);
++	W8(tp, CHIP_CMD, R8(tp, CHIP_CMD) | CMD_STOP_REQ);
++	rtl_poll32(tp, TX_CONFIG, tmp, tmp & TX_CONFIG_EMPTY, 100, 666);
++
++	rtl_chip_reset(tp);
++}
++
++static void rtl_set_mac(struct rtl_soc *tp, const u8 *addr)
++{
++	W8(tp, CFG9346, CFG9346_UNLOCK);
++	W32(tp, MAC4, addr[4] | addr[5] << 8);
++	R32(tp, MAC4);
++	W32(tp, MAC0, get_unaligned_le32(addr));
++	R32(tp, MAC0);
++	W8(tp, CFG9346, CFG9346_LOCK);
++}
++
++static void rtl_set_rx_mode(struct net_device *dev)
++{
++	struct rtl_soc *tp = netdev_priv(dev);
++	u32 mode = RX_ACCEPT_BROADCAST | RX_ACCEPT_MY_PHYS;
++	u32 filter[2] = { 0, 0 };
++
++	if (dev->flags & IFF_PROMISC) {
++		mode |= RX_ACCEPT_MULTICAST | RX_ACCEPT_ALL_PHYS;
++		filter[0] = filter[1] = ~0;
++	} else if (netdev_mc_count(dev) > MC_FILTER_LIMIT ||
++		   dev->flags & IFF_ALLMULTI) {
++		mode |= RX_ACCEPT_MULTICAST;
++		filter[0] = filter[1] = ~0;
++	} else {
++		struct netdev_hw_addr *ha;
++
++		netdev_for_each_mc_addr(ha, dev) {
++			u32 bit = ether_crc(ETH_ALEN, ha->addr) >> 26;
++
++			filter[bit >> 5] |= BIT(bit & 31);
++			mode |= RX_ACCEPT_MULTICAST;
++		}
++	}
++
++	W32(tp, MAR0 + 4, swab32(filter[0]));
++	W32(tp, MAR0, swab32(filter[1]));
++	W32(tp, RX_CONFIG, RX_CONFIG_BASE | mode);
++}
++
++static void rtl_set_rx_features(struct rtl_soc *tp, netdev_features_t features)
++{
++	u16 cmd = R16(tp, CPLUS_CMD);
++
++	cmd &= ~(CPLUS_RX_CHKSUM | CPLUS_RX_VLAN);
++	if (features & NETIF_F_RXCSUM)
++		cmd |= CPLUS_RX_CHKSUM;
++	if (features & NETIF_F_HW_VLAN_CTAG_RX)
++		cmd |= CPLUS_RX_VLAN;
++	W16(tp, CPLUS_CMD, cmd | CPLUS_PKT_CNTR_DIS | CPLUS_INTT_1);
++	R16(tp, CPLUS_CMD);
++}
++
++static void rtl_hw_start(struct rtl_soc *tp)
++{
++	struct net_device *dev = tp->dev;
++
++	W8(tp, CFG9346, CFG9346_UNLOCK);
++
++	W8(tp, MAX_TX_PACKET_SIZE, 8064 >> 7);
++	W16(tp, RX_MAX_SIZE, RX_MAX_FRAME);
++	rtl_set_rx_features(tp, dev->features);
++	W16(tp, INTR_MITIGATE, 0x5151);
++
++	W32(tp, TX_DESC_ADDR_HIGH, upper_32_bits(tp->tx_ring_dma));
++	W32(tp, TX_DESC_ADDR_LOW, lower_32_bits(tp->tx_ring_dma));
++	W32(tp, RX_DESC_ADDR_HIGH, upper_32_bits(tp->rx_ring_dma));
++	W32(tp, RX_DESC_ADDR_LOW, lower_32_bits(tp->rx_ring_dma));
++
++	W32(tp, TX_CONFIG, TX_CONFIG_DMA_IFG);
++	R8(tp, INTR_MASK);
++	W32(tp, TX_CONFIG, R32(tp, TX_CONFIG) | TX_CONFIG_AUTO_FIFO);
++
++	/* FIFO thresholds */
++	rtl_eri_write(tp, 0xc8, ERIAR_MASK_0101, 0x080002);
++	rtl_eri_write(tp, 0xcc, ERIAR_MASK_0001, 0x38);
++	rtl_eri_write(tp, 0xd0, ERIAR_MASK_0001, 0x48);
++	rtl_eri_write(tp, 0xe8, ERIAR_MASK_1111, 0x00100006);
++
++	rtl_csi_modify(tp, 0x70c, 0xff000000, 0x17000000);
++
++	/* reset the packet filter */
++	rtl_eri_modify(tp, 0xdc, ERIAR_MASK_0001, BIT(0), 0);
++	rtl_eri_modify(tp, 0xdc, ERIAR_MASK_0001, 0, BIT(0));
++	rtl_eri_write(tp, 0x2f8, ERIAR_MASK_0011, 0x1d8f);
++
++	W8(tp, CHIP_CMD, CMD_TX_ENB | CMD_RX_ENB);
++	W32(tp, MISC, R32(tp, MISC) & ~MISC_RXDV_GATED_EN);
++	W8(tp, MAX_TX_PACKET_SIZE, 0x27);
++
++	rtl_eri_write(tp, 0xc0, ERIAR_MASK_0011, 0);
++	rtl_eri_write(tp, 0xb8, ERIAR_MASK_0011, 0);
++
++	W8(tp, EEE_LED, R8(tp, EEE_LED) & ~0x07);
++
++	rtl_eri_modify(tp, 0x2fc, ERIAR_MASK_0001, 0x06, 0x01);
++	rtl_eri_modify(tp, 0x1b0, ERIAR_MASK_0011, 0x1000, 0);
++
++	W32(tp, LEDSEL, 0x00060000 | tp->led_cfg);
++
++	W8(tp, CONFIG2, R8(tp, CONFIG2) & ~CONFIG2_CLKREQ_EN);
++	W8(tp, CONFIG5, R8(tp, CONFIG5) & ~CONFIG5_ASPM_EN);
++
++	W8(tp, CFG9346, CFG9346_LOCK);
++
++	W8(tp, CHIP_CMD, CMD_TX_ENB | CMD_RX_ENB);
++
++	netif_addr_lock_bh(dev);
++	rtl_set_rx_mode(dev);
++	netif_addr_unlock_bh(dev);
++
++	W16(tp, MULTI_INTR, R16(tp, MULTI_INTR) & 0xf000);
++
++	W16(tp, INTR_MASK, INTR_ALL);
++}
++
++/* ---------------------------------------------------------------------- */
++/* Descriptor rings */
++
++/*
++ * The device can read the descriptors at any time, so the writes need the same
++ * barrier as before a doorbell.  dma_wmb() is not enough on this SoC.
++ */
++static void rtl_rx_give(struct rtl_soc *tp, unsigned int entry)
++{
++	struct rtl_desc *desc = &tp->rx_ring[entry];
++	u32 eor = entry == NUM_RX_DESC - 1 ? DESC_RING_END : 0;
++
++	desc->opts2 = 0;
++	desc->addr = cpu_to_le64(tp->rx_dma[entry]);
++	wmb();	/* the address must be valid before the device owns it */
++	WRITE_ONCE(desc->opts1, cpu_to_le32(DESC_OWN | eor | RX_MAX_FRAME));
++}
++
++static void rtl_ring_reset(struct rtl_soc *tp)
++{
++	unsigned int i;
++
++	memset(tp->tx_ring, 0, TX_RING_BYTES);
++	tp->tx_ring[NUM_TX_DESC - 1].opts1 = cpu_to_le32(DESC_RING_END);
++
++	for (i = 0; i < NUM_RX_DESC; i++)
++		rtl_rx_give(tp, i);
++
++	tp->cur_tx = 0;
++	tp->dirty_tx = 0;
++	tp->cur_rx = 0;
++	netdev_reset_queue(tp->dev);
++}
++
++static void rtl_tx_unmap(struct rtl_soc *tp, unsigned int entry)
++{
++	struct rtl_desc *desc = &tp->tx_ring[entry];
++	struct rtl_tx_info *info = &tp->tx_info[entry];
++
++	/* The first part of a packet is linear, the others are pages. */
++	if (le32_to_cpu(desc->opts1) & DESC_FIRST_FRAG)
++		dma_unmap_single(tp->d, le64_to_cpu(desc->addr), info->len,
++				 DMA_TO_DEVICE);
++	else
++		dma_unmap_page(tp->d, le64_to_cpu(desc->addr), info->len,
++			       DMA_TO_DEVICE);
++
++	info->len = 0;
++}
++
++/* The device is stopped. */
++static void rtl_tx_clear(struct rtl_soc *tp)
++{
++	unsigned int i;
++
++	for (i = 0; i < NUM_TX_DESC; i++) {
++		struct rtl_tx_info *info = &tp->tx_info[i];
++
++		if (info->len)
++			rtl_tx_unmap(tp, i);
++		if (info->skb) {
++			dev_kfree_skb_any(info->skb);
++			info->skb = NULL;
++			tp->dev->stats.tx_dropped++;
++		}
++	}
++}
++
++static void rtl_rx_free(struct rtl_soc *tp)
++{
++	unsigned int i;
++
++	for (i = 0; i < NUM_RX_DESC; i++) {
++		if (!tp->rx_buf[i])
++			continue;
++		dma_unmap_single(tp->d, tp->rx_dma[i], RX_BUF_SIZE,
++				 DMA_FROM_DEVICE);
++		kfree(tp->rx_buf[i]);
++		tp->rx_buf[i] = NULL;
++	}
++}
++
++static int rtl_rx_alloc(struct rtl_soc *tp)
++{
++	unsigned int i;
++
++	for (i = 0; i < NUM_RX_DESC; i++) {
++		void *buf = kmalloc(RX_BUF_SIZE, GFP_KERNEL);
++
++		if (!buf)
++			goto err;
++
++		tp->rx_dma[i] = dma_map_single(tp->d, buf, RX_BUF_SIZE,
++					       DMA_FROM_DEVICE);
++		if (dma_mapping_error(tp->d, tp->rx_dma[i])) {
++			kfree(buf);
++			goto err;
++		}
++		tp->rx_buf[i] = buf;
++	}
++
++	return 0;
++
++err:
++	rtl_rx_free(tp);
++	return -ENOMEM;
++}
++
++static unsigned int rtl_tx_avail(struct rtl_soc *tp)
++{
++	return READ_ONCE(tp->dirty_tx) + NUM_TX_DESC - READ_ONCE(tp->cur_tx);
++}
++
++static netdev_tx_t rtl_start_xmit(struct sk_buff *skb, struct net_device *dev)
++{
++	struct rtl_soc *tp = netdev_priv(dev);
++	struct skb_shared_info *shinfo = skb_shinfo(skb);
++	unsigned int first = tp->cur_tx % NUM_TX_DESC;
++	unsigned int entry = first;
++	struct rtl_desc *desc;
++	u32 opts1 = DESC_OWN, opts2 = 0;
++	dma_addr_t dma;
++	u32 len, eor;
++	int i;
++
++	if (unlikely(rtl_tx_avail(tp) < shinfo->nr_frags + 1)) {
++		netif_stop_queue(dev);
++		return NETDEV_TX_BUSY;
++	}
++
++	if (skb_vlan_tag_present(skb))
++		opts2 |= TXD2_VLAN_TAG | swab16(skb_vlan_tag_get(skb));
++
++	if (shinfo->gso_size) {
++		opts1 |= TXD1_LSO;
++		opts2 |= min_t(u32, shinfo->gso_size, TXD2_MSS_MAX) << TXD2_MSS_SHIFT;
++	} else if (skb->ip_summed == CHECKSUM_PARTIAL) {
++		if (ip_hdr(skb)->protocol == IPPROTO_TCP)
++			opts2 |= TXD2_IP_CS | TXD2_TCP_CS;
++		else if (ip_hdr(skb)->protocol == IPPROTO_UDP)
++			opts2 |= TXD2_IP_CS | TXD2_UDP_CS;
++		else if (skb_checksum_help(skb))
++			goto drop;
++	}
++
++	len = skb_headlen(skb);
++	dma = dma_map_single(tp->d, skb->data, len, DMA_TO_DEVICE);
++	if (dma_mapping_error(tp->d, dma))
++		goto drop;
++
++	desc = &tp->tx_ring[first];
++	desc->addr = cpu_to_le64(dma);
++	desc->opts2 = cpu_to_le32(opts2);
++	tp->tx_info[first].len = len;
++
++	for (i = 0; i < shinfo->nr_frags; i++) {
++		const skb_frag_t *frag = &shinfo->frags[i];
++		u32 flen = skb_frag_size(frag);
++
++		dma = skb_frag_dma_map(tp->d, frag, 0, flen, DMA_TO_DEVICE);
++		if (dma_mapping_error(tp->d, dma))
++			goto unmap;
++
++		entry = (entry + 1) % NUM_TX_DESC;
++		eor = entry == NUM_TX_DESC - 1 ? DESC_RING_END : 0;
++
++		desc = &tp->tx_ring[entry];
++		desc->addr = cpu_to_le64(dma);
++		desc->opts2 = cpu_to_le32(opts2);
++		desc->opts1 = cpu_to_le32(opts1 | eor | flen |
++					  (i == shinfo->nr_frags - 1 ?
++					   DESC_LAST_FRAG : 0));
++		tp->tx_info[entry].len = flen;
++	}
++
++	tp->tx_info[entry].skb = skb;
++
++	netdev_sent_queue(dev, skb->len);
++	skb_tx_timestamp(skb);
++
++	wmb();	/* everything else must be valid before the device owns it */
++
++	eor = first == NUM_TX_DESC - 1 ? DESC_RING_END : 0;
++	opts1 |= DESC_FIRST_FRAG;
++	if (!shinfo->nr_frags)
++		opts1 |= DESC_LAST_FRAG;
++	WRITE_ONCE(tp->tx_ring[first].opts1, cpu_to_le32(opts1 | eor | len));
++
++	/* pairs with the barrier in rtl_tx() */
++	smp_store_release(&tp->cur_tx, tp->cur_tx + shinfo->nr_frags + 1);
++
++	W8(tp, TX_POLL, TX_POLL_NPQ);	/* includes a wmb() */
++
++	if (rtl_tx_avail(tp) < MAX_SKB_FRAGS + 1) {
++		netif_stop_queue(dev);
++		/* Do not miss a ring update from rtl_tx(). */
++		smp_mb__after_atomic();
++		if (rtl_tx_avail(tp) >= MAX_SKB_FRAGS + 1)
++			netif_start_queue(dev);
++	}
++
++	return NETDEV_TX_OK;
++
++unmap:
++	/* Undo the fragments and then the linear part. */
++	while (entry != first) {
++		desc = &tp->tx_ring[entry];
++		dma_unmap_page(tp->d, le64_to_cpu(desc->addr),
++			       tp->tx_info[entry].len, DMA_TO_DEVICE);
++		desc->opts1 = entry == NUM_TX_DESC - 1 ?
++			      cpu_to_le32(DESC_RING_END) : 0;
++		tp->tx_info[entry].len = 0;
++		entry = (entry + NUM_TX_DESC - 1) % NUM_TX_DESC;
++	}
++	dma_unmap_single(tp->d, le64_to_cpu(tp->tx_ring[first].addr),
++			 tp->tx_info[first].len, DMA_TO_DEVICE);
++	tp->tx_info[first].len = 0;
++drop:
++	dev_kfree_skb_any(skb);
++	dev->stats.tx_dropped++;
++	return NETDEV_TX_OK;
++}
++
++static netdev_features_t rtl_features_check(struct sk_buff *skb,
++					    struct net_device *dev,
++					    netdev_features_t features)
++{
++	/* The hardware parses the packet itself, from a plain IPv4 header. */
++	if (skb->encapsulation)
++		features &= ~(NETIF_F_CSUM_MASK | NETIF_F_GSO_MASK);
++
++	return vlan_features_check(skb, features);
++}
++
++static void rtl_tx(struct rtl_soc *tp, int budget)
++{
++	unsigned int cur = smp_load_acquire(&tp->cur_tx);
++	unsigned int dirty = tp->dirty_tx;
++	unsigned int bytes = 0, pkts = 0;
++
++	for (; dirty != cur; dirty++) {
++		unsigned int entry = dirty % NUM_TX_DESC;
++		struct rtl_tx_info *info = &tp->tx_info[entry];
++		u32 status = le32_to_cpu(READ_ONCE(tp->tx_ring[entry].opts1));
++
++		if (status & DESC_OWN)
++			break;
++
++		dma_rmb();
++		rtl_tx_unmap(tp, entry);
++
++		if (info->skb) {
++			pkts++;
++			bytes += info->skb->len;
++			napi_consume_skb(info->skb, budget);
++			info->skb = NULL;
++		}
++	}
++
++	if (tp->dirty_tx == dirty)
++		return;
++
++	netdev_completed_queue(tp->dev, pkts, bytes);
++	dev_sw_netstats_tx_add(tp->dev, pkts, bytes);
++
++	WRITE_ONCE(tp->dirty_tx, dirty);
++	smp_mb();	/* pairs with the queue stop in rtl_start_xmit() */
++
++	if (netif_queue_stopped(tp->dev) &&
++	    rtl_tx_avail(tp) >= MAX_SKB_FRAGS + 1)
++		netif_wake_queue(tp->dev);
++
++	/* The device can lose a doorbell when the packets are close together. */
++	if (READ_ONCE(tp->cur_tx) != dirty)
++		W8(tp, TX_POLL, TX_POLL_NPQ);
++}
++
++static void rtl_rx_one(struct rtl_soc *tp, unsigned int entry, u32 status)
++{
++	struct net_device *dev = tp->dev;
++	struct sk_buff *skb;
++	unsigned int len;
++	u32 opts2;
++
++	if (unlikely(status & RXD1_RES)) {
++		dev->stats.rx_errors++;
++		if (status & (RXD1_RWT | RXD1_RUNT))
++			dev->stats.rx_length_errors++;
++		if (status & RXD1_CRC)
++			dev->stats.rx_crc_errors++;
++		return;
++	}
++
++	/* Frames in more than one buffer are too long. */
++	len = status & RXD1_LEN_MASK;
++	if (unlikely(!(status & DESC_FIRST_FRAG) || !(status & DESC_LAST_FRAG) ||
++		     len < ETH_HLEN + ETH_FCS_LEN || len > RX_BUF_SIZE)) {
++		dev->stats.rx_dropped++;
++		dev->stats.rx_length_errors++;
++		return;
++	}
++	len -= ETH_FCS_LEN;
++
++	skb = napi_alloc_skb(&tp->napi, len);
++	if (unlikely(!skb)) {
++		dev->stats.rx_dropped++;
++		return;
++	}
++
++	dma_sync_single_for_cpu(tp->d, tp->rx_dma[entry], len, DMA_FROM_DEVICE);
++	prefetch(tp->rx_buf[entry]);
++	skb_put_data(skb, tp->rx_buf[entry], len);
++	dma_sync_single_for_device(tp->d, tp->rx_dma[entry], len,
++				   DMA_FROM_DEVICE);
++
++	if (dev->features & NETIF_F_RXCSUM) {
++		u32 proto = status & RXD1_PROTO_MASK;
++
++		if ((proto == RXD1_PROTO_TCP && !(status & RXD1_TCP_FAIL)) ||
++		    (proto == RXD1_PROTO_UDP && !(status & RXD1_UDP_FAIL)))
++			skb->ip_summed = CHECKSUM_UNNECESSARY;
++	}
++
++	opts2 = le32_to_cpu(tp->rx_ring[entry].opts2);
++	if (opts2 & RXD2_VLAN_TAG)
++		__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q),
++				       swab16(opts2 & 0xffff));
++
++	skb->protocol = eth_type_trans(skb, dev);
++	napi_gro_receive(&tp->napi, skb);
++
++	dev_sw_netstats_rx_add(dev, len);
++}
++
++static int rtl_rx(struct rtl_soc *tp, int budget)
++{
++	int done;
++
++	for (done = 0; done < budget; done++) {
++		unsigned int entry = tp->cur_rx % NUM_RX_DESC;
++		u32 status = le32_to_cpu(READ_ONCE(tp->rx_ring[entry].opts1));
++
++		if (status & DESC_OWN)
++			break;
++
++		dma_rmb();
++		rtl_rx_one(tp, entry, status);
++		rtl_rx_give(tp, entry);
++		tp->cur_rx++;
++	}
++
++	return done;
++}
++
++static int rtl_poll(struct napi_struct *napi, int budget)
++{
++	struct rtl_soc *tp = container_of(napi, struct rtl_soc, napi);
++	u16 status = R16(tp, INTR_STATUS);
++	int done;
++
++	W16(tp, INTR_STATUS, status);
++
++	if (status & INTR_LINK_CHG)
++		schedule_work(&tp->link_work);
++	if (status & INTR_SYS_ERR)
++		schedule_work(&tp->reset_work);
++
++	rtl_tx(tp, budget);
++	done = rtl_rx(tp, budget);
++
++	if (done < budget && napi_complete_done(napi, done))
++		W16(tp, INTR_MASK, INTR_ALL);
++
++	return done;
++}
++
++static irqreturn_t rtl_interrupt(int irq, void *data)
++{
++	struct rtl_soc *tp = data;
++	u16 status = R16(tp, INTR_STATUS);
++
++	if (status == 0xffff || !(status & INTR_ALL))
++		return IRQ_NONE;
++
++	/* Always mask: NAPI can be disabled, and the interrupt is a level. */
++	W16(tp, INTR_MASK, 0);
++	napi_schedule(&tp->napi);
++
++	return IRQ_HANDLED;
++}
++
++/* ---------------------------------------------------------------------- */
++/* Work items and net_device operations */
++
++static void rtl_check_link(struct rtl_soc *tp)
++{
++	u8 status = R8(tp, PHY_STATUS);
++	bool link = status & PHY_STATUS_LINK;
++
++	gpiod_set_value_cansleep(tp->led_100m,
++				 link && (status & PHY_STATUS_100M));
++
++	if (link == netif_carrier_ok(tp->dev))
++		return;
++
++	if (link) {
++		netif_carrier_on(tp->dev);
++		netdev_info(tp->dev, "link up, %s Mbps, %s duplex\n",
++			    status & PHY_STATUS_1000M ? "1000" :
++			    status & PHY_STATUS_100M ? "100" : "10",
++			    status & PHY_STATUS_FULL_DUP ? "full" : "half");
++	} else {
++		netif_carrier_off(tp->dev);
++		netdev_info(tp->dev, "link down\n");
++	}
++}
++
++static void rtl_reset(struct rtl_soc *tp)
++{
++	napi_disable(&tp->napi);
++	netif_tx_disable(tp->dev);
++
++	rtl_hw_stop(tp);
++	rtl_tx_clear(tp);
++	rtl_ring_reset(tp);
++
++	napi_enable(&tp->napi);
++	rtl_hw_start(tp);
++	netif_trans_update(tp->dev);
++	netif_wake_queue(tp->dev);
++}
++
++static void rtl_link_work(struct work_struct *work)
++{
++	struct rtl_soc *tp = container_of(work, struct rtl_soc, link_work);
++
++	rtnl_lock();
++	if (netif_running(tp->dev)) {
++		/*
++		 * Without a link the MAC can be in a power saving mode that
++		 * stops the DMA.  A reset brings the rings back in step.
++		 */
++		if (R8(tp, PHY_STATUS) & PHY_STATUS_LINK)
++			rtl_reset(tp);
++		rtl_check_link(tp);
++	}
++	rtnl_unlock();
++}
++
++static void rtl_reset_work(struct work_struct *work)
++{
++	struct rtl_soc *tp = container_of(work, struct rtl_soc, reset_work);
++
++	rtnl_lock();
++	if (netif_running(tp->dev)) {
++		netdev_warn(tp->dev, "resetting the device\n");
++		rtl_reset(tp);
++		rtl_check_link(tp);
++	}
++	rtnl_unlock();
++}
++
++static void rtl_tx_timeout(struct net_device *dev, unsigned int txqueue)
++{
++	struct rtl_soc *tp = netdev_priv(dev);
++
++	dev->stats.tx_errors++;
++	schedule_work(&tp->reset_work);
++}
++
++static int rtl_open(struct net_device *dev)
++{
++	struct rtl_soc *tp = netdev_priv(dev);
++	int ret = -ENOMEM;
++
++	tp->tx_ring = dma_alloc_coherent(tp->d, TX_RING_BYTES, &tp->tx_ring_dma,
++					 GFP_KERNEL);
++	if (!tp->tx_ring)
++		return -ENOMEM;
++
++	tp->rx_ring = dma_alloc_coherent(tp->d, RX_RING_BYTES, &tp->rx_ring_dma,
++					 GFP_KERNEL);
++	if (!tp->rx_ring)
++		goto err_tx_ring;
++
++	ret = rtl_rx_alloc(tp);
++	if (ret)
++		goto err_rx_ring;
++
++	rtl_ring_reset(tp);
++
++	ret = request_irq(dev->irq, rtl_interrupt, 0, dev->name, tp);
++	if (ret)
++		goto err_rx;
++
++	netif_carrier_off(dev);
++	napi_enable(&tp->napi);
++	rtl_phy_init(tp);
++	rtl_hw_start(tp);
++	netif_start_queue(dev);
++	rtl_check_link(tp);
++
++	return 0;
++
++err_rx:
++	rtl_rx_free(tp);
++err_rx_ring:
++	dma_free_coherent(tp->d, RX_RING_BYTES, tp->rx_ring, tp->rx_ring_dma);
++err_tx_ring:
++	dma_free_coherent(tp->d, TX_RING_BYTES, tp->tx_ring, tp->tx_ring_dma);
++	return ret;
++}
++
++static int rtl_close(struct net_device *dev)
++{
++	struct rtl_soc *tp = netdev_priv(dev);
++
++	napi_disable(&tp->napi);
++	netif_tx_disable(dev);
++
++	rtl_hw_stop(tp);
++	free_irq(dev->irq, tp);
++	rtl_phy_write(tp, 0, MII_BMCR, BMCR_PDOWN);
++	netif_carrier_off(dev);
++	gpiod_set_value_cansleep(tp->led_100m, 0);
++
++	rtl_tx_clear(tp);
++	rtl_rx_free(tp);
++	dma_free_coherent(tp->d, RX_RING_BYTES, tp->rx_ring, tp->rx_ring_dma);
++	dma_free_coherent(tp->d, TX_RING_BYTES, tp->tx_ring, tp->tx_ring_dma);
++
++	return 0;
++}
++
++static int rtl_set_mac_address(struct net_device *dev, void *p)
++{
++	int ret = eth_mac_addr(dev, p);
++
++	if (ret)
++		return ret;
++
++	rtl_set_mac(netdev_priv(dev), dev->dev_addr);
++
++	return 0;
++}
++
++static int rtl_set_features(struct net_device *dev, netdev_features_t features)
++{
++	if (netif_running(dev))
++		rtl_set_rx_features(netdev_priv(dev), features);
++
++	return 0;
++}
++
++static int rtl_ioctl(struct net_device *dev, struct ifreq *ifr, int cmd)
++{
++	struct rtl_soc *tp = netdev_priv(dev);
++
++	if (!netif_running(dev))
++		return -ENODEV;
++
++	return generic_mii_ioctl(&tp->mii, if_mii(ifr), cmd, NULL);
++}
++
++static const struct net_device_ops rtl_netdev_ops = {
++	.ndo_open		= rtl_open,
++	.ndo_stop		= rtl_close,
++	.ndo_start_xmit		= rtl_start_xmit,
++	.ndo_features_check	= rtl_features_check,
++	.ndo_tx_timeout		= rtl_tx_timeout,
++	.ndo_validate_addr	= eth_validate_addr,
++	.ndo_set_mac_address	= rtl_set_mac_address,
++	.ndo_set_rx_mode	= rtl_set_rx_mode,
++	.ndo_set_features	= rtl_set_features,
++	.ndo_eth_ioctl		= rtl_ioctl,
++};
++
++static int rtl_get_link_ksettings(struct net_device *dev,
++				  struct ethtool_link_ksettings *cmd)
++{
++	struct rtl_soc *tp = netdev_priv(dev);
++
++	mii_ethtool_get_link_ksettings(&tp->mii, cmd);
++
++	return 0;
++}
++
++static int rtl_set_link_ksettings(struct net_device *dev,
++				  const struct ethtool_link_ksettings *cmd)
++{
++	struct rtl_soc *tp = netdev_priv(dev);
++
++	/* The PHY is set up again when the interface goes up. */
++	if (!netif_running(dev))
++		return -ENETDOWN;
++
++	return mii_ethtool_set_link_ksettings(&tp->mii, cmd);
++}
++
++static int rtl_nway_reset(struct net_device *dev)
++{
++	struct rtl_soc *tp = netdev_priv(dev);
++
++	return netif_running(dev) ? mii_nway_restart(&tp->mii) : -ENETDOWN;
++}
++
++static const struct ethtool_ops rtl_ethtool_ops = {
++	.get_link		= ethtool_op_get_link,
++	.get_link_ksettings	= rtl_get_link_ksettings,
++	.set_link_ksettings	= rtl_set_link_ksettings,
++	.nway_reset		= rtl_nway_reset,
++	.get_ts_info		= ethtool_op_get_ts_info,
++};
++
++/* ---------------------------------------------------------------------- */
++/* Probe */
++
++static void rtl_clk_disable(void *data)
++{
++	struct rtl_soc *tp = data;
++
++	clk_bulk_disable_unprepare(ARRAY_SIZE(tp->clks), tp->clks);
++}
++
++/* Safe to run when the boot loader has already started the device. */
++static int rtl_power_on(struct rtl_soc *tp)
++{
++	int ret;
++
++	ret = reset_control_deassert(tp->rst_gphy);
++	if (ret)
++		return ret;
++	usleep_range(200, 300);
++
++	regmap_clear_bits(tp->iso, ISO_ETN_TESTIO, ISO_ETN_BYPASS);
++	regmap_clear_bits(tp->iso, ISO_ETN_DBUS_CTRL, ISO_ETN_DBUS_CG);
++	usleep_range(200, 300);
++
++	/* The reset of the MAC needs a clock pulse. */
++	ret = clk_bulk_prepare_enable(ARRAY_SIZE(tp->clks), tp->clks);
++	if (ret)
++		return ret;
++	clk_bulk_disable_unprepare(ARRAY_SIZE(tp->clks), tp->clks);
++
++	ret = reset_control_deassert(tp->rst_gmac);
++	if (ret)
++		return ret;
++
++	ret = clk_bulk_prepare_enable(ARRAY_SIZE(tp->clks), tp->clks);
++	if (ret)
++		return ret;
++	msleep(100);
++
++	ret = devm_add_action_or_reset(tp->d, rtl_clk_disable, tp);
++	if (ret)
++		return ret;
++
++	return regmap_update_bits(tp->iso, ISO_PWRCUT_ETN, ISO_PHY_ADDR_MASK,
++				  ISO_PHY_ADDR);
++}
++
++static void rtl_hw_init(struct rtl_soc *tp)
++{
++	W32(tp, RX_CONFIG, RX_CONFIG_BASE);
++	W16(tp, INTR_MASK, 0);
++
++	rtl_exit_oob(tp);
++	rtl_chip_reset(tp);
++	W16(tp, INTR_STATUS, 0xffff);
++
++	W8(tp, CFG9346, CFG9346_UNLOCK);
++	W8(tp, CONFIG1, R8(tp, CONFIG1) | CONFIG1_PM_ENABLE);
++	W8(tp, CONFIG5, R8(tp, CONFIG5) & CONFIG5_PME_STATUS);
++	W8(tp, CONFIG3, R8(tp, CONFIG3) & ~CONFIG3_MAGIC_PACKET);
++	W8(tp, CFG9346, CFG9346_LOCK);
++}
++
++static int rtl_init_mac_address(struct rtl_soc *tp)
++{
++	struct net_device *dev = tp->dev;
++	u8 addr[ETH_ALEN];
++	int ret, i;
++
++	ret = of_get_ethdev_address(tp->d->of_node, dev);
++	if (ret == -EPROBE_DEFER)
++		return ret;
++	if (ret) {
++		/* Use the address that the boot loader has set. */
++		for (i = 0; i < 10; i++) {
++			u32 low = R32(tp, MAC0);
++
++			put_unaligned_le32(low, addr);
++			put_unaligned_le16(R32(tp, MAC4), addr + 4);
++			/* The first reads can return a filler value. */
++			if (get_unaligned((u32 *)addr) != 0xdeadbeef)
++				break;
++			R32(tp, PHYAR);
++			usleep_range(10000, 11000);
++		}
++
++		if (i < 10 && is_valid_ether_addr(addr)) {
++			eth_hw_addr_set(dev, addr);
++		} else {
++			eth_hw_addr_random(dev);
++			dev_warn(tp->d, "no MAC address, using a random one\n");
++		}
++	}
++
++	rtl_set_mac(tp, dev->dev_addr);
++
++	return 0;
++}
++
++static int rtl_probe(struct platform_device *pdev)
++{
++	struct device *d = &pdev->dev;
++	struct net_device *dev;
++	struct regmap *sb2;
++	struct rtl_soc *tp;
++	u32 rev;
++	int ret;
++
++	dev = devm_alloc_etherdev(d, sizeof(*tp));
++	if (!dev)
++		return -ENOMEM;
++
++	SET_NETDEV_DEV(dev, d);
++	platform_set_drvdata(pdev, dev);
++	tp = netdev_priv(dev);
++	tp->dev = dev;
++	tp->d = d;
++	INIT_WORK(&tp->link_work, rtl_link_work);
++	INIT_WORK(&tp->reset_work, rtl_reset_work);
++
++	tp->mmio = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(tp->mmio))
++		return PTR_ERR(tp->mmio);
++
++	dev->irq = platform_get_irq(pdev, 0);
++	if (dev->irq < 0)
++		return dev->irq;
++
++	ret = dma_set_mask_and_coherent(d, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++
++	tp->iso = syscon_regmap_lookup_by_phandle(d->of_node, "realtek,iso");
++	if (IS_ERR(tp->iso))
++		return dev_err_probe(d, PTR_ERR(tp->iso), "no ISO syscon\n");
++
++	sb2 = syscon_regmap_lookup_by_phandle(d->of_node, "realtek,sb2");
++	if (IS_ERR(sb2))
++		return dev_err_probe(d, PTR_ERR(sb2), "no SB2 syscon\n");
++	ret = regmap_read(sb2, SB2_CHIP_REV, &rev);
++	if (ret)
++		return ret;
++	tp->is_b00 = rev >= SB2_CHIP_REV_B00;
++
++	tp->clks[0].id = "etn_sys";
++	tp->clks[1].id = "etn_250m";
++	ret = devm_clk_bulk_get(d, ARRAY_SIZE(tp->clks), tp->clks);
++	if (ret)
++		return dev_err_probe(d, ret, "no clocks\n");
++
++	tp->rst_gphy = devm_reset_control_get_exclusive(d, "gphy");
++	if (IS_ERR(tp->rst_gphy))
++		return dev_err_probe(d, PTR_ERR(tp->rst_gphy), "no PHY reset\n");
++	tp->rst_gmac = devm_reset_control_get_exclusive(d, "gmac");
++	if (IS_ERR(tp->rst_gmac))
++		return dev_err_probe(d, PTR_ERR(tp->rst_gmac), "no MAC reset\n");
++
++	tp->led_100m = devm_gpiod_get_optional(d, "led-100m", GPIOD_OUT_LOW);
++	if (IS_ERR(tp->led_100m))
++		return dev_err_probe(d, PTR_ERR(tp->led_100m), "no LED GPIO\n");
++	if (tp->led_100m)
++		regmap_clear_bits(tp->iso, ISO_MUXPAD1, ISO_MUXPAD1_GPIO30);
++
++	tp->led_cfg = 0x804f;
++	of_property_read_u32(d->of_node, "realtek,led-config", &tp->led_cfg);
++
++	ret = rtl_power_on(tp);
++	if (ret)
++		return dev_err_probe(d, ret, "failed to power on\n");
++
++	rtl_hw_init(tp);
++
++	ret = rtl_init_mac_address(tp);
++	if (ret)
++		return ret;
++
++	tp->mii.dev = dev;
++	tp->mii.mdio_read = rtl_mii_read;
++	tp->mii.mdio_write = rtl_mii_write;
++	tp->mii.phy_id = 1;
++	tp->mii.phy_id_mask = 0x1f;
++	tp->mii.reg_num_mask = 0x1f;
++	tp->mii.supports_gmii = 1;
++
++	dev->netdev_ops = &rtl_netdev_ops;
++	dev->ethtool_ops = &rtl_ethtool_ops;
++	dev->watchdog_timeo = TX_TIMEOUT;
++	dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
++	dev->hw_features = NETIF_F_SG | NETIF_F_IP_CSUM | NETIF_F_TSO |
++			   NETIF_F_RXCSUM | NETIF_F_HW_VLAN_CTAG_TX |
++			   NETIF_F_HW_VLAN_CTAG_RX;
++	dev->features = dev->hw_features;
++	dev->vlan_features = NETIF_F_SG | NETIF_F_IP_CSUM | NETIF_F_TSO;
++	netif_set_tso_max_size(dev, TSO_MAX_SIZE);
++	netif_set_tso_max_segs(dev, TSO_MAX_SEGS);
++	netif_napi_add(dev, &tp->napi, rtl_poll);
++	netif_carrier_off(dev);
++
++	ret = register_netdev(dev);
++	if (ret)
++		return dev_err_probe(d, ret, "failed to register\n");
++
++	netdev_info(dev, "RTD1295 Gigabit Ethernet, %pM, IRQ %d\n",
++		    dev->dev_addr, dev->irq);
++
++	return 0;
++}
++
++static void rtl_remove(struct platform_device *pdev)
++{
++	struct net_device *dev = platform_get_drvdata(pdev);
++	struct rtl_soc *tp = netdev_priv(dev);
++
++	unregister_netdev(dev);
++	cancel_work_sync(&tp->link_work);
++	cancel_work_sync(&tp->reset_work);
++}
++
++static void rtl_shutdown(struct platform_device *pdev)
++{
++	struct net_device *dev = platform_get_drvdata(pdev);
++
++	/* Stop the DMA before a kexec or a reboot. */
++	rtnl_lock();
++	netif_device_detach(dev);
++	if (netif_running(dev))
++		dev_close(dev);
++	rtnl_unlock();
++}
++
++static const struct of_device_id rtl_of_match[] = {
++	{ .compatible = "realtek,rtd1295-gmac" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, rtl_of_match);
++
++static struct platform_driver rtl_driver = {
++	.probe		= rtl_probe,
++	.remove		= rtl_remove,
++	.shutdown	= rtl_shutdown,
++	.driver = {
++		.name		= DRV_NAME,
++		.of_match_table	= rtl_of_match,
++	},
++};
++module_platform_driver(rtl_driver);
++
++MODULE_DESCRIPTION("Realtek RTD1295 Gigabit Ethernet driver");
++MODULE_AUTHOR("Realtek and the Linux r8168 crew <netdev@vger.kernel.org>");
++MODULE_LICENSE("GPL");
+-- 
+2.98.0
+

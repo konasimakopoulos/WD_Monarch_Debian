@@ -1,0 +1,14 @@
+[Unit]
+Description=Install Debian to the internal disk (the stick was made with write-usb.sh --installer)
+ConditionPathExists=/boot/firmware/install-to-disk
+After=boot-firmware.mount local-fs.target systemd-udev-settle.service
+Requires=boot-firmware.mount
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/wd-install-disk --from-stick
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

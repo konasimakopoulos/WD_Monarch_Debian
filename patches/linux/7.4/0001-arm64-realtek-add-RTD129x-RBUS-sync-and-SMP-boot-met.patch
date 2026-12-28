@@ -1,0 +1,419 @@
+From 24700892b2f812fb5fd5ce03c08bd321908093dc Mon Sep 17 00:00:00 2001
+From: wd-monarch port <wd-monarch@localhost>
+Date: Mon, 14 Dec 2026 22:32:00 +0200
+Subject: [PATCH 01/12] arm64: realtek: add RTD129x RBUS sync and SMP boot
+ method
+
+The RTD129x SoCs need a dummy register write after a DSB, so that devices
+on the RBUS see earlier writes to DRAM.  Add it to wmb() and writel(),
+behind a static key.
+
+The stock firmware of the WD My Cloud Home has no PSCI.  Add its
+"rtk-spin-table" enable method.  CPU hotplug and suspend are not ported.
+---
+ arch/arm64/Kconfig.platforms       | 10 ++++
+ arch/arm64/include/asm/barrier.h   | 13 ++++
+ arch/arm64/include/asm/io.h        |  4 ++
+ arch/arm64/kernel/Makefile         |  1 +
+ arch/arm64/kernel/cpu_ops.c        |  6 ++
+ arch/arm64/kernel/rtd129x-head.S   | 61 +++++++++++++++++++
+ arch/arm64/kernel/rtd129x-smp.c    | 95 ++++++++++++++++++++++++++++++
+ drivers/soc/Kconfig                |  1 +
+ drivers/soc/Makefile               |  1 +
+ drivers/soc/realtek/Kconfig        | 17 ++++++
+ drivers/soc/realtek/Makefile       |  2 +
+ drivers/soc/realtek/rtd129x-rbus.c | 59 +++++++++++++++++++
+ 12 files changed, 270 insertions(+)
+ create mode 100644 arch/arm64/kernel/rtd129x-head.S
+ create mode 100644 arch/arm64/kernel/rtd129x-smp.c
+ create mode 100644 drivers/soc/realtek/Kconfig
+ create mode 100644 drivers/soc/realtek/Makefile
+ create mode 100644 drivers/soc/realtek/rtd129x-rbus.c
+
+diff --git a/arch/arm64/Kconfig.platforms b/arch/arm64/Kconfig.platforms
+index d2acfac73..eb1772bc5 100644
+--- a/arch/arm64/Kconfig.platforms
++++ b/arch/arm64/Kconfig.platforms
+@@ -339,6 +339,16 @@ config ARCH_REALTEK
+ 	  This enables support for the ARMv8 based Realtek chipsets,
+ 	  like the RTD1295.
+ 
++config RTD129X_SMP
++	bool "Realtek RTD129x SMP boot without PSCI"
++	depends on ARCH_REALTEK
++	default y
++	help
++	  The stock boot firmware of some RTD129x devices, such as the
++	  Western Digital My Cloud Home, has no PSCI.  This option adds the
++	  "rtk-spin-table" enable method, so that Linux can start the
++	  secondary CPUs on these devices.
++
+ config ARCH_RENESAS
+ 	bool "Renesas SoC Platforms"
+ 	help
+diff --git a/arch/arm64/include/asm/barrier.h b/arch/arm64/include/asm/barrier.h
+index 9495c4441..1b7bc02a7 100644
+--- a/arch/arm64/include/asm/barrier.h
++++ b/arch/arm64/include/asm/barrier.h
+@@ -62,7 +62,20 @@
+ 
+ #define __mb()		dsb(sy)
+ #define __rmb()		dsb(ld)
++#if defined(CONFIG_RTD129X_RBUS_SYNC) && !defined(__KVM_NVHE_HYPERVISOR__) && \
++	!defined(BUILD_VDSO) && !defined(__DISABLE_EXPORTS)
++/*
++ * On Realtek RTD129x a completed DSB does not guarantee that earlier writes
++ * to DRAM are visible to devices on the RBUS.  See rtd129x-rbus.c.
++ */
++#ifndef __ASSEMBLER__
++extern void rtd129x_rbus_sync(void);
++#endif
++#define __wmb()		do { dsb(st); rtd129x_rbus_sync(); } while (0)
++#define __arch_io_bw()	__wmb()
++#else
+ #define __wmb()		dsb(st)
++#endif
+ 
+ #define __dma_mb()	dmb(osh)
+ #define __dma_rmb()	dmb(oshld)
+diff --git a/arch/arm64/include/asm/io.h b/arch/arm64/include/asm/io.h
+index 9aa0bb08a..23002547d 100644
+--- a/arch/arm64/include/asm/io.h
++++ b/arch/arm64/include/asm/io.h
+@@ -121,7 +121,11 @@ static __always_inline u64 __raw_readq(const volatile void __iomem *addr)
+ 		     : "memory");					\
+ })
+ 
++#ifdef __arch_io_bw
++#define __io_bw()		__arch_io_bw()
++#else
+ #define __io_bw()		dma_wmb()
++#endif
+ #define __io_br(v)
+ #define __io_aw(v)
+ 
+diff --git a/arch/arm64/kernel/Makefile b/arch/arm64/kernel/Makefile
+index ea6633943..a941a0dfd 100644
+--- a/arch/arm64/kernel/Makefile
++++ b/arch/arm64/kernel/Makefile
+@@ -58,6 +58,7 @@ obj-$(CONFIG_ARMV8_DEPRECATED)		+= armv8_deprecated.o
+ obj-$(CONFIG_ACPI)			+= acpi.o
+ obj-$(CONFIG_ACPI_NUMA)			+= acpi_numa.o
+ obj-$(CONFIG_ARM64_ACPI_PARKING_PROTOCOL)	+= acpi_parking_protocol.o
++obj-$(CONFIG_RTD129X_SMP)			+= rtd129x-smp.o rtd129x-head.o
+ obj-$(CONFIG_PARAVIRT)			+= paravirt.o
+ obj-$(CONFIG_RANDOMIZE_BASE)		+= kaslr.o
+ obj-$(CONFIG_HIBERNATION)		+= hibernate.o hibernate-asm.o
+diff --git a/arch/arm64/kernel/cpu_ops.c b/arch/arm64/kernel/cpu_ops.c
+index e133011f6..b989db843 100644
+--- a/arch/arm64/kernel/cpu_ops.c
++++ b/arch/arm64/kernel/cpu_ops.c
+@@ -19,11 +19,17 @@ extern const struct cpu_operations smp_spin_table_ops;
+ extern const struct cpu_operations acpi_parking_protocol_ops;
+ #endif
+ extern const struct cpu_operations cpu_psci_ops;
++#ifdef CONFIG_RTD129X_SMP
++extern const struct cpu_operations rtd129x_spin_table_ops;
++#endif
+ 
+ static const struct cpu_operations *cpu_ops[NR_CPUS] __ro_after_init;
+ 
+ static const struct cpu_operations *const dt_supported_cpu_ops[] __initconst = {
+ 	&smp_spin_table_ops,
++#ifdef CONFIG_RTD129X_SMP
++	&rtd129x_spin_table_ops,
++#endif
+ 	&cpu_psci_ops,
+ 	NULL,
+ };
+diff --git a/arch/arm64/kernel/rtd129x-head.S b/arch/arm64/kernel/rtd129x-head.S
+new file mode 100644
+index 000000000..da29e0c8f
+--- /dev/null
++++ b/arch/arm64/kernel/rtd129x-head.S
+@@ -0,0 +1,61 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Entry point of the secondary CPUs on Realtek RTD129x SoCs
++ *
++ * Based on the Realtek / Western Digital 4.9 kernel.
++ * Copyright (c) 2017 Realtek Semiconductor Corp.
++ */
++
++#include <linux/linkage.h>
++#include <asm/assembler.h>
++#include <asm/ptrace.h>
++#include <asm/sysreg.h>
++
++/* NS | RES1 (bits 4, 5) | SMD | HCE | RW */
++#define RTD129X_SCR_EL3		0x5b1
++/* Only the RES1 bits: MMU, caches and alignment checks off, little endian */
++#define RTD129X_SCTLR_EL2	0x30c50830
++/* EL2h with D, A, I and F masked */
++#define RTD129X_SPSR_EL3	(PSR_D_BIT | PSR_A_BIT | PSR_I_BIT | PSR_F_BIT | PSR_MODE_EL2h)
++
++#define RTD129X_TIMER_HZ	27000000
++#define A53_CPUECTLR_EL1	S3_1_C15_C2_1
++#define A53_CPUECTLR_SMPEN	(1 << 6)
++
++	.section ".idmap.text", "a"
++
++/*
++ * The MMU is off.  The boot ROM may hand over in EL3.  The kernel can not run
++ * there, so switch to non-secure EL2 first.
++ */
++SYM_CODE_START(rtd129x_secondary_entry)
++	mrs	x0, CurrentEL
++	cmp	x0, #(3 << 2)
++	b.ne	1f
++
++	mov	x0, #RTD129X_SCR_EL3
++	msr	scr_el3, x0
++	msr	cptr_el3, xzr			// no traps to EL3
++
++	mov_q	x0, RTD129X_TIMER_HZ
++	msr	cntfrq_el0, x0
++
++	mrs	x0, A53_CPUECTLR_EL1		// join the coherency domain
++	orr	x0, x0, #A53_CPUECTLR_SMPEN
++	msr	A53_CPUECTLR_EL1, x0
++
++	mov	x0, #0x33ff			// no traps to EL2
++	msr	cptr_el2, x0
++	msr	cntvoff_el2, xzr
++	mov_q	x0, RTD129X_SCTLR_EL2
++	msr	sctlr_el2, x0
++
++	mov	x0, #RTD129X_SPSR_EL3
++	msr	spsr_el3, x0
++	adr	x0, 1f
++	msr	elr_el3, x0
++	isb
++	eret
++
++1:	b	secondary_holding_pen
++SYM_CODE_END(rtd129x_secondary_entry)
+diff --git a/arch/arm64/kernel/rtd129x-smp.c b/arch/arm64/kernel/rtd129x-smp.c
+new file mode 100644
+index 000000000..712028d0e
+--- /dev/null
++++ b/arch/arm64/kernel/rtd129x-smp.c
+@@ -0,0 +1,95 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * SMP boot method for Realtek RTD129x SoCs without PSCI
++ *
++ * The boot firmware parks the secondary CPUs until a non-zero 32-bit entry
++ * address shows up in a register of the SB2 block.  This differs from the
++ * standard "spin-table" method in two ways:  the release address is a 32-bit
++ * device register and not memory, and the CPUs may arrive in EL3.
++ *
++ * Based on rtd129x_spin_table.c from the Realtek / Western Digital 4.9 kernel.
++ * Copyright (c) 2017 Realtek Semiconductor Corp.
++ * Author: Chih-Feng Tai <james.tai@realtek.com>
++ */
++
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/of.h>
++#include <linux/smp.h>
++
++#include <asm/cacheflush.h>
++#include <asm/cpu_ops.h>
++#include <asm/smp_plat.h>
++
++extern void rtd129x_secondary_entry(void);
++extern volatile unsigned long secondary_holding_pen_release;
++
++static phys_addr_t cpu_release_addr[NR_CPUS];
++
++static int rtd129x_cpu_init(unsigned int cpu)
++{
++	struct device_node *dn = of_get_cpu_node(cpu, NULL);
++	u64 addr;
++	int ret;
++
++	if (!dn)
++		return -ENODEV;
++
++	ret = of_property_read_u64(dn, "cpu-release-addr", &addr);
++	if (ret)
++		pr_err("CPU %d: missing or invalid cpu-release-addr property\n",
++		       cpu);
++	else
++		cpu_release_addr[cpu] = addr;
++
++	of_node_put(dn);
++
++	return ret;
++}
++
++static int rtd129x_cpu_prepare(unsigned int cpu)
++{
++	phys_addr_t entry = __pa_symbol(rtd129x_secondary_entry);
++	void __iomem *release;
++
++	if (!cpu_release_addr[cpu])
++		return -ENODEV;
++
++	if (upper_32_bits(entry)) {
++		pr_err("CPU %d: entry point is above 4 GiB\n", cpu);
++		return -ERANGE;
++	}
++
++	release = ioremap(cpu_release_addr[cpu], sizeof(u32));
++	if (!release)
++		return -ENOMEM;
++
++	writel(lower_32_bits(entry), release);
++	/* Make sure that the register write is done before the event. */
++	dsb(sy);
++	sev();
++
++	iounmap(release);
++
++	return 0;
++}
++
++static int rtd129x_cpu_boot(unsigned int cpu)
++{
++	unsigned long start = (unsigned long)&secondary_holding_pen_release;
++
++	/* The CPU reads this with the MMU off, so clean it to the PoC. */
++	secondary_holding_pen_release = cpu_logical_map(cpu);
++	dcache_clean_inval_poc(start,
++			       start + sizeof(secondary_holding_pen_release));
++	sev();
++
++	return 0;
++}
++
++const struct cpu_operations rtd129x_spin_table_ops = {
++	.name		= "rtk-spin-table",
++	.cpu_init	= rtd129x_cpu_init,
++	.cpu_prepare	= rtd129x_cpu_prepare,
++	.cpu_boot	= rtd129x_cpu_boot,
++};
+diff --git a/drivers/soc/Kconfig b/drivers/soc/Kconfig
+index a2d65adff..d63b9d4dc 100644
+--- a/drivers/soc/Kconfig
++++ b/drivers/soc/Kconfig
+@@ -20,6 +20,7 @@ source "drivers/soc/microchip/Kconfig"
+ source "drivers/soc/nuvoton/Kconfig"
+ source "drivers/soc/pxa/Kconfig"
+ source "drivers/soc/qcom/Kconfig"
++source "drivers/soc/realtek/Kconfig"
+ source "drivers/soc/renesas/Kconfig"
+ source "drivers/soc/rockchip/Kconfig"
+ source "drivers/soc/samsung/Kconfig"
+diff --git a/drivers/soc/Makefile b/drivers/soc/Makefile
+index c9e689080..a6076aa81 100644
+--- a/drivers/soc/Makefile
++++ b/drivers/soc/Makefile
+@@ -26,6 +26,7 @@ obj-y				+= nuvoton/
+ obj-y				+= pxa/
+ obj-y				+= amlogic/
+ obj-y				+= qcom/
++obj-$(CONFIG_ARCH_REALTEK)	+= realtek/
+ obj-y				+= renesas/
+ obj-y				+= rockchip/
+ obj-$(CONFIG_SOC_SAMSUNG)	+= samsung/
+diff --git a/drivers/soc/realtek/Kconfig b/drivers/soc/realtek/Kconfig
+new file mode 100644
+index 000000000..eed43e7d9
+--- /dev/null
++++ b/drivers/soc/realtek/Kconfig
+@@ -0,0 +1,17 @@
++# SPDX-License-Identifier: GPL-2.0-only
++if ARCH_REALTEK
++
++config RTD129X_RBUS_SYNC
++	bool "RTD129x RBUS write synchronisation"
++	depends on ARM64
++	default y
++	help
++	  On the RTD1293/RTD1295/RTD1296 SoCs a DSB is not enough to make
++	  earlier writes to DRAM visible to the devices behind the RBUS.  A
++	  dummy write to a synchronisation register in the SB2 block is also
++	  needed.  This option adds that write to wmb() and writel().  It is
++	  switched on at boot time on the affected SoCs only.
++
++	  Say Y if the kernel will run on one of these SoCs.
++
++endif
+diff --git a/drivers/soc/realtek/Makefile b/drivers/soc/realtek/Makefile
+new file mode 100644
+index 000000000..bcafb2603
+--- /dev/null
++++ b/drivers/soc/realtek/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_RTD129X_RBUS_SYNC)	+= rtd129x-rbus.o
+diff --git a/drivers/soc/realtek/rtd129x-rbus.c b/drivers/soc/realtek/rtd129x-rbus.c
+new file mode 100644
+index 000000000..c5d3bd3ff
+--- /dev/null
++++ b/drivers/soc/realtek/rtd129x-rbus.c
+@@ -0,0 +1,59 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Realtek RTD129x RBUS write synchronisation
++ *
++ * Writes from the CPU to DRAM can still be pending in the SB2 bridge when a
++ * DSB completes.  A device that is then started by a register write could read
++ * stale descriptors.  A write to the RBUS sync register drains the bridge.
++ *
++ * Based on rtk_barrier.c from the Realtek / Western Digital 4.9 kernel.
++ * Copyright (c) 2017 Realtek Semiconductor Corp.
++ */
++
++#include <linux/cache.h>
++#include <linux/export.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/jump_label.h>
++#include <linux/of.h>
++#include <linux/printk.h>
++
++#define RBUS_SYNC_PHYS	0x9801a020
++#define RBUS_SYNC_MAGIC	0x1234
++
++static void __iomem *rbus_sync_reg __ro_after_init;
++static DEFINE_STATIC_KEY_FALSE(rbus_sync_key);
++
++/* Called from wmb() and writel(), after a dsb(st). */
++void notrace rtd129x_rbus_sync(void)
++{
++	if (!static_branch_unlikely(&rbus_sync_key))
++		return;
++
++	__raw_writel(RBUS_SYNC_MAGIC, rbus_sync_reg);
++	dsb(st);
++}
++EXPORT_SYMBOL(rtd129x_rbus_sync);
++
++static const char * const rtd129x_compatibles[] __initconst = {
++	"realtek,rtd1293",
++	"realtek,rtd1295",
++	"realtek,rtd1296",
++	NULL
++};
++
++static int __init rtd129x_rbus_sync_init(void)
++{
++	if (!of_machine_compatible_match(rtd129x_compatibles))
++		return 0;
++
++	rbus_sync_reg = ioremap(RBUS_SYNC_PHYS, 4);
++	if (!rbus_sync_reg)
++		return -ENOMEM;
++
++	static_branch_enable(&rbus_sync_key);
++	pr_info("rtd129x: RBUS write synchronisation enabled\n");
++
++	return 0;
++}
++early_initcall(rtd129x_rbus_sync_init);
+-- 
+2.98.0
+

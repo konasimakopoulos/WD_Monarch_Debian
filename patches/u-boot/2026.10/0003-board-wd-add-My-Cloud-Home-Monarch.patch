@@ -1,0 +1,285 @@
+From 7c6f9a1802c4e5bb3136aea301b5ebd5af23acaa Mon Sep 17 00:00:00 2001
+From: wd-monarch port <wd-monarch@localhost>
+Date: Mon, 14 Dec 2026 23:27:10 +0200
+Subject: [PATCH 3/3] board: wd: add My Cloud Home (Monarch)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ board/wd/monarch/Kconfig     | 16 ++++++++
+ board/wd/monarch/MAINTAINERS |  9 ++++
+ board/wd/monarch/Makefile    |  3 ++
+ board/wd/monarch/monarch.c   | 79 ++++++++++++++++++++++++++++++++++++
+ board/wd/monarch/monarch.env | 26 ++++++++++++
+ configs/wd_monarch_defconfig | 73 +++++++++++++++++++++++++++++++++
+ include/configs/wd_monarch.h | 11 +++++
+ 7 files changed, 217 insertions(+)
+ create mode 100644 board/wd/monarch/Kconfig
+ create mode 100644 board/wd/monarch/MAINTAINERS
+ create mode 100644 board/wd/monarch/Makefile
+ create mode 100644 board/wd/monarch/monarch.c
+ create mode 100644 board/wd/monarch/monarch.env
+ create mode 100644 configs/wd_monarch_defconfig
+ create mode 100644 include/configs/wd_monarch.h
+
+diff --git a/board/wd/monarch/Kconfig b/board/wd/monarch/Kconfig
+new file mode 100644
+index 00000000..b899f4b3
+--- /dev/null
++++ b/board/wd/monarch/Kconfig
+@@ -0,0 +1,16 @@
++if TARGET_WD_MONARCH
++
++config SYS_BOARD
++	default "monarch"
++
++config SYS_VENDOR
++	default "wd"
++
++config SYS_CONFIG_NAME
++	default "wd_monarch"
++
++# The stock firmware moves an Image to text_offset and uses 0 as the base.
++config LNX_KRNL_IMG_TEXT_OFFSET_BASE
++	default 0x0
++
++endif
+diff --git a/board/wd/monarch/MAINTAINERS b/board/wd/monarch/MAINTAINERS
+new file mode 100644
+index 00000000..cc1b9abc
+--- /dev/null
++++ b/board/wd/monarch/MAINTAINERS
+@@ -0,0 +1,9 @@
++WD MY CLOUD HOME (MONARCH)
++M:	wd-monarch port <wd-monarch@localhost>
++S:	Maintained
++F:	arch/arm/dts/rtd129*
++F:	arch/arm/include/asm/arch-rtd129x/
++F:	arch/arm/mach-rtd129x/
++F:	board/wd/monarch/
++F:	configs/wd_monarch_defconfig
++F:	include/configs/wd_monarch.h
+diff --git a/board/wd/monarch/Makefile b/board/wd/monarch/Makefile
+new file mode 100644
+index 00000000..53a4dca9
+--- /dev/null
++++ b/board/wd/monarch/Makefile
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: GPL-2.0+
++
++obj-y += monarch.o
+diff --git a/board/wd/monarch/monarch.c b/board/wd/monarch/monarch.c
+new file mode 100644
+index 00000000..c1ba3d55
+--- /dev/null
++++ b/board/wd/monarch/monarch.c
+@@ -0,0 +1,79 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Western Digital My Cloud Home ("Monarch")
++ *
++ * This U-Boot runs after the stock boot firmware:  a 32-bit U-Boot 2012.07 in
++ * the SPI flash loads this image like a Linux Image, and a 64-bit U-Boot
++ * 2015.07 starts it.
++ */
++
++#include <env.h>
++#include <init.h>
++#include <led.h>
++#include <net.h>
++#include <asm/io.h>
++#include <linux/sizes.h>
++#include <linux/string.h>
++#include <u-boot/crc.h>
++
++/* The 32-bit U-Boot leaves a copy of its environment here. */
++#define STOCK_ENV_ADDR		0x10000000UL
++#define STOCK_ENV_SIZE		SZ_8K
++
++int board_init(void)
++{
++	return 0;
++}
++
++static const char *stock_env_get(const char *name)
++{
++	const char *env = (const char *)(STOCK_ENV_ADDR + sizeof(u32));
++	const char *end = env + STOCK_ENV_SIZE - sizeof(u32);
++	size_t name_len = strlen(name);
++	size_t len;
++
++	for (; env < end && *env; env += len + 1) {
++		len = strnlen(env, end - env);
++		if (env + len >= end)
++			break;
++		if (!strncmp(env, name, name_len) && env[name_len] == '=')
++			return env + name_len + 1;
++	}
++
++	return NULL;
++}
++
++/*
++ * The factory partition in the SPI flash has the MAC address and the serial
++ * number.  Take them from the environment of the stock U-Boot, so that this
++ * U-Boot needs no access to the flash.
++ */
++static void import_stock_env(void)
++{
++	const char *val;
++	u8 mac[ARP_HLEN];
++
++	if (crc32(0, (void *)(STOCK_ENV_ADDR + sizeof(u32)),
++		  STOCK_ENV_SIZE - sizeof(u32)) != readl(STOCK_ENV_ADDR)) {
++		printf("No environment from the stock U-Boot\n");
++		return;
++	}
++
++	val = stock_env_get("ethaddr");
++	if (val && !env_get("ethaddr")) {
++		string_to_enetaddr(val, mac);
++		if (is_valid_ethaddr(mac))
++			eth_env_set_enetaddr("ethaddr", mac);
++	}
++
++	val = stock_env_get("serial");
++	if (val && !env_get("serial#"))
++		env_set("serial#", val);
++}
++
++int board_late_init(void)
++{
++	import_stock_env();
++
++	return 0;
++}
+diff --git a/board/wd/monarch/monarch.env b/board/wd/monarch/monarch.env
+new file mode 100644
+index 00000000..c837747d
+--- /dev/null
++++ b/board/wd/monarch/monarch.env
+@@ -0,0 +1,26 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++
++/*
++ * Memory that the stock firmware uses, and that must not be overwritten:
++ *   0x00000000 - 0x000fffff  boot ROM, shared memory, secondary CPUs
++ *   0x01b00000 - 0x01fbdfff  audio firmware
++ *   0x01ffe000 - 0x02001fff  audio firmware
++ *   0x10000000 - 0x10ffffff  environment, secure firmware
++ */
++kernel_addr_r=0x03000000
++fdt_addr_r=0x02100000
++fdtoverlay_addr_r=0x02200000
++scriptaddr=0x02300000
++pxefile_addr_r=0x02400000
++ramdisk_addr_r=0x11000000
++kernel_comp_addr_r=0x09000000
++kernel_comp_size=0x06000000
++fdtfile=realtek/rtd1295-wd-monarch.dtb
++fdt_high=0x10000000
++initrd_high=0x3b000000
++console=ttyS0,115200n8
++boot_targets=usb scsi dhcp
++boot_targets_button=usb
++stdin=serial
++stdout=serial
++stderr=serial
+diff --git a/configs/wd_monarch_defconfig b/configs/wd_monarch_defconfig
+new file mode 100644
+index 00000000..765e2820
+--- /dev/null
++++ b/configs/wd_monarch_defconfig
+@@ -0,0 +1,73 @@
++CONFIG_ARM=y
++CONFIG_ARCH_RTD129X=y
++CONFIG_TARGET_WD_MONARCH=y
++CONFIG_TEXT_BASE=0x03000000
++CONFIG_SYS_MALLOC_LEN=0x2000000
++CONFIG_SYS_MALLOC_F_LEN=0x8000
++CONFIG_NR_DRAM_BANKS=1
++CONFIG_ENV_SIZE=0x4000
++CONFIG_DEFAULT_DEVICE_TREE="rtd1295-wd-monarch"
++CONFIG_SYS_LOAD_ADDR=0x09000000
++CONFIG_IDENT_STRING=" WD My Cloud Home"
++CONFIG_ENV_VARS_UBOOT_CONFIG=y
++CONFIG_SYS_HAS_NONCACHED_MEMORY=y
++CONFIG_SYS_NONCACHED_MEMORY=0x100000
++CONFIG_FIT=y
++CONFIG_BOOTSTD_FULL=y
++CONFIG_BOOTDELAY=3
++CONFIG_OF_BOARD_SETUP=n
++CONFIG_USE_PREBOOT=y
++CONFIG_PREBOOT="led white:status on"
++CONFIG_BOOTCOMMAND="if button Reset; then setenv boot_targets ${boot_targets_button}; fi; usb start; bootflow scan -b"
++CONFIG_SYS_CBSIZE=1024
++CONFIG_SYS_PBSIZE=1054
++CONFIG_DISPLAY_CPUINFO=y
++CONFIG_BOARD_LATE_INIT=y
++CONFIG_HUSH_PARSER=y
++CONFIG_SYS_PROMPT="monarch> "
++CONFIG_CMD_BOOTZ=n
++CONFIG_CMD_BUTTON=y
++CONFIG_CMD_CLK=y
++CONFIG_CMD_GPIO=y
++CONFIG_CMD_GPT=y
++CONFIG_CMD_LED=y
++CONFIG_CMD_MEMTEST=y
++CONFIG_CMD_PWM=y
++CONFIG_CMD_REGULATOR=y
++CONFIG_CMD_SCSI=y
++CONFIG_CMD_USB=y
++CONFIG_CMD_BOOTMENU=y
++CONFIG_CMD_DHCP=y
++CONFIG_CMD_MII=n
++CONFIG_CMD_PING=y
++CONFIG_CMD_PXE=y
++CONFIG_CMD_BTRFS=y
++CONFIG_CMD_EXT2=y
++CONFIG_CMD_EXT4=y
++CONFIG_CMD_FAT=y
++CONFIG_CMD_FS_GENERIC=y
++CONFIG_CMD_SF=n
++CONFIG_OF_CONTROL=y
++CONFIG_ENV_IS_NOWHERE=y
++CONFIG_NET_RANDOM_ETHADDR=y
++CONFIG_AHCI=y
++CONFIG_RTD1295_AHCI=y
++CONFIG_BUTTON=y
++CONFIG_BUTTON_GPIO=y
++CONFIG_LED=y
++CONFIG_LED_PWM=y
++CONFIG_LED_BLINK=n
++CONFIG_MMC=n
++CONFIG_R8169SOC=y
++CONFIG_DM_PWM=y
++CONFIG_PWM_RTD129X=y
++CONFIG_DM_REGULATOR=y
++CONFIG_DM_REGULATOR_FIXED=y
++CONFIG_SCSI=y
++CONFIG_SYSRESET=y
++CONFIG_SYSRESET_RTD129X=y
++CONFIG_USB=y
++CONFIG_USB_XHCI_HCD=y
++CONFIG_USB_XHCI_RTD1295=y
++CONFIG_USB_STORAGE=y
++CONFIG_USB_KEYBOARD=n
+diff --git a/include/configs/wd_monarch.h b/include/configs/wd_monarch.h
+new file mode 100644
+index 00000000..ce5cc55f
+--- /dev/null
++++ b/include/configs/wd_monarch.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * Configuration of the Western Digital My Cloud Home ("Monarch")
++ */
++
++#ifndef __CONFIGS_WD_MONARCH_H
++#define __CONFIGS_WD_MONARCH_H
++
++#define CFG_SYS_BAUDRATE_TABLE	{ 9600, 57600, 115200 }
++
++#endif
+-- 
+2.98.0
+

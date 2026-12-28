@@ -1,0 +1,50 @@
+#!/bin/sh
+# Write the files that our U-Boot reads to start Linux: the kernels, the device tree and
+# extlinux/extlinux.conf.  On the USB stick they go to the FAT partition (/boot/firmware), on
+# the internal disk to the /boot partition.  Run by the kernel package hooks.  The newest
+# kernel is the default; the others stay in the menu (serial console) as a way back.
+#   wd-update-boot
+set -e
+DTB=realtek/rtd1295-wd-monarch.dtb
+if [ -n "${BOOT_DIR:-}" ]; then D=$BOOT_DIR
+elif mountpoint -q /boot/firmware; then D=/boot/firmware
+elif mountpoint -q /boot; then D=/boot
+else echo "wd-update-boot: no boot partition is mounted" >&2; exit 1; fi
+ROOT=${ROOT_PARTUUID:-$(findmnt -no PARTUUID /)}
+[ -n "$ROOT" ] || { echo "wd-update-boot: no PARTUUID for /" >&2; exit 1; }
+KS=$(ls /boot/vmlinuz-* 2>/dev/null | sed 's|.*/vmlinuz-||' | grep -v '\.new$' | sort -rV)
+[ -n "$KS" ] || { echo "wd-update-boot: no kernel in /boot" >&2; exit 1; }
+NEW=$(echo "$KS" | head -1)
+[ -f "/usr/lib/linux-image-$NEW/$DTB" ] || { echo "wd-update-boot: /usr/lib/linux-image-$NEW/$DTB is missing" >&2; exit 1; }
+mkdir -p "$D/extlinux" "$D/dtbs/realtek"
+if [ "$D" != /boot ]; then
+	for k in $KS; do
+		cmp -s "/boot/vmlinuz-$k" "$D/vmlinuz-$k" && continue
+		cp "/boot/vmlinuz-$k" "$D/vmlinuz-$k.new" && mv "$D/vmlinuz-$k.new" "$D/vmlinuz-$k"
+	done
+	for f in "$D"/vmlinuz-*; do	# kernels that were removed
+		[ -e "/boot/${f##*/}" ] || rm -f "$f"
+	done
+fi
+# one device tree directory for each kernel, the newest also as dtbs/ (the default)
+for k in $KS; do
+	[ -f "/usr/lib/linux-image-$k/$DTB" ] || continue
+	mkdir -p "$D/dtbs-$k/realtek"
+	cp "/usr/lib/linux-image-$k/$DTB" "$D/dtbs-$k/$DTB"
+done
+for f in "$D"/dtbs-*; do [ -e "/boot/vmlinuz-${f##*/dtbs-}" ] || rm -rf "$f"; done
+cp "/usr/lib/linux-image-$NEW/$DTB" "$D/dtbs/$DTB.new" && mv "$D/dtbs/$DTB.new" "$D/dtbs/$DTB"
+. /etc/os-release
+{
+	printf 'default l0\ntimeout 5\n'
+	i=0
+	for k in $KS; do
+		dt=/dtbs-$k; [ $i = 0 ] && dt=/dtbs
+		printf 'label l%s\n\tmenu label %s, Linux %s\n\tlinux /vmlinuz-%s\n\tfdtdir %s\n\tappend console=ttyS0,115200n8 root=PARTUUID=%s rootwait rw\n' \
+			$i "$PRETTY_NAME" "$k" "$k" "$dt" "$ROOT"
+		i=$((i + 1))
+	done
+} > "$D/extlinux/extlinux.conf.new"
+mv "$D/extlinux/extlinux.conf.new" "$D/extlinux/extlinux.conf"
+sync
+echo "wd-update-boot: $D boots Linux $NEW with root=PARTUUID=$ROOT"

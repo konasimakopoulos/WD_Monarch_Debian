@@ -1,0 +1,325 @@
+From 94de391242389743b660477022a09cc9a0925e5c Mon Sep 17 00:00:00 2001
+From: wd-monarch port <wd-monarch@localhost>
+Date: Mon, 14 Dec 2026 22:32:12 +0200
+Subject: [PATCH 02/12] irqchip: add Realtek RTD129x interrupt multiplexer
+
+---
+ drivers/irqchip/Kconfig       |  10 ++
+ drivers/irqchip/Makefile      |   1 +
+ drivers/irqchip/irq-rtd129x.c | 271 ++++++++++++++++++++++++++++++++++
+ 3 files changed, 282 insertions(+)
+ create mode 100644 drivers/irqchip/irq-rtd129x.c
+
+diff --git a/drivers/irqchip/Kconfig b/drivers/irqchip/Kconfig
+index 0f3bbf14c..23bbc73d1 100644
+--- a/drivers/irqchip/Kconfig
++++ b/drivers/irqchip/Kconfig
+@@ -282,6 +282,16 @@ config RDA_INTC
+ 	bool
+ 	select IRQ_DOMAIN
+ 
++config RTD129X_INTC
++	bool "Realtek RTD129x interrupt multiplexer"
++	depends on ARCH_REALTEK || COMPILE_TEST
++	default ARCH_REALTEK
++	select IRQ_DOMAIN
++	help
++	  Support for the MISC and ISO interrupt multiplexers of the Realtek
++	  RTD1293, RTD1295 and RTD1296 SoCs.  They serve the UART, GPIO, I2C,
++	  RTC and IR interrupts.
++
+ config RENESAS_INTC_IRQPIN
+ 	bool "Renesas INTC External IRQ Pin Support" if COMPILE_TEST
+ 	select IRQ_DOMAIN
+diff --git a/drivers/irqchip/Makefile b/drivers/irqchip/Makefile
+index ab33cccd8..bb1fbc696 100644
+--- a/drivers/irqchip/Makefile
++++ b/drivers/irqchip/Makefile
+@@ -129,6 +129,7 @@ obj-$(CONFIG_LOONGSON_PCH_LPC)		+= irq-loongson-pch-lpc.o
+ obj-$(CONFIG_MST_IRQ)			+= irq-mst-intc.o
+ obj-$(CONFIG_SL28CPLD_INTC)		+= irq-sl28cpld.o
+ obj-$(CONFIG_MACH_REALTEK_RTL)		+= irq-realtek-rtl.o
++obj-$(CONFIG_RTD129X_INTC)		+= irq-rtd129x.o
+ obj-$(CONFIG_WPCM450_AIC)		+= irq-wpcm450-aic.o
+ obj-$(CONFIG_IRQ_IDT3243X)		+= irq-idt3243x.o
+ obj-$(CONFIG_APPLE_AIC)			+= irq-apple-aic.o
+diff --git a/drivers/irqchip/irq-rtd129x.c b/drivers/irqchip/irq-rtd129x.c
+new file mode 100644
+index 000000000..a8d7a911b
+--- /dev/null
++++ b/drivers/irqchip/irq-rtd129x.c
+@@ -0,0 +1,271 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Realtek RTD129x interrupt multiplexer
++ *
++ * The MISC and ISO blocks each collect the interrupts of their low-speed
++ * peripherals in one GIC interrupt.  The block has a status register, where a
++ * written 1 clears the bits, and an enable register.  The bit numbers in the
++ * two registers are not the same for all interrupts, and some interrupts have
++ * no enable bit.
++ *
++ * Based on irq-rtd129x.c from the Realtek / Western Digital 4.9 kernel.
++ * Copyright (C) 2017 Realtek Semiconductor Corporation
++ */
++
++#include <linux/bits.h>
++#include <linux/io.h>
++#include <linux/irq.h>
++#include <linux/irqchip.h>
++#include <linux/irqchip/chained_irq.h>
++#include <linux/irqdomain.h>
++#include <linux/of_address.h>
++#include <linux/of_irq.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++
++#define RTD129X_MUX_IRQS	32
++
++#define EN_NONE			0xfe	/* no enable bit, always on */
++#define EN_INVAL		0x00	/* not connected */
++/* Enable bit 0 is not used, so 0 can mark the inputs that do not exist. */
++
++struct rtd129x_mux_info {
++	u32 isr;
++	u32 ier;
++	u8 enable_bit[RTD129X_MUX_IRQS];
++};
++
++struct rtd129x_mux {
++	void __iomem *base;
++	const struct rtd129x_mux_info *info;
++	struct irq_domain *domain;
++	raw_spinlock_t lock;	/* protects the enable register */
++	unsigned int parent_irq;
++};
++
++static const struct rtd129x_mux_info rtd1295_misc_info = {
++	.isr = 0x0c,
++	.ier = 0x80,
++	.enable_bit = {
++		[2] = EN_NONE,
++		[3] = 3,	/* UART1 */
++		[5] = 5,	/* UART1 timeout */
++		[6] = EN_NONE,
++		[7] = EN_NONE,
++		[8] = 7,	/* UART2 */
++		[9] = EN_NONE,
++		[10] = 10,	/* RTC minute */
++		[11] = 11,	/* RTC hour */
++		[12] = 12,	/* RTC date */
++		[13] = 6,	/* UART2 timeout */
++		[14] = 14,	/* I2C5 */
++		[15] = 15,	/* I2C4 */
++		[19] = 19,	/* GPIO assert */
++		[20] = 20,	/* GPIO deassert */
++		[21] = 21,	/* LSADC0 */
++		[22] = 22,	/* LSADC1 */
++		[23] = 28,	/* I2C3 */
++		[24] = 24,	/* smart card */
++		[26] = 26,	/* I2C2 */
++		[27] = 27,	/* GSPI */
++		[29] = 29,	/* fan */
++	},
++};
++
++static const struct rtd129x_mux_info rtd1295_iso_info = {
++	.isr = 0x00,
++	.ier = 0x40,
++	.enable_bit = {
++		[1] = EN_NONE,
++		[2] = 2,	/* UART0 */
++		[5] = 5,	/* IR receiver */
++		[7] = EN_NONE,
++		[8] = 8,	/* I2C0 */
++		[9] = EN_NONE,
++		[11] = 11,	/* I2C1 */
++		[12] = 12,	/* RTC half second */
++		[13] = 13,	/* RTC alarm */
++		[19] = 19,	/* GPIO assert */
++		[20] = 20,	/* GPIO deassert */
++		[21] = EN_NONE,
++		[22] = EN_NONE,
++		[23] = EN_NONE,
++		[24] = EN_NONE,
++		[29] = 29,	/* GPHY DV */
++		[30] = 30,	/* GPHY AV */
++		[31] = 31,	/* I2C1 request */
++	},
++};
++
++static void rtd129x_mux_update_enable(struct irq_data *d, bool enable)
++{
++	struct rtd129x_mux *mux = irq_data_get_irq_chip_data(d);
++	u8 bit = mux->info->enable_bit[d->hwirq];
++	unsigned long flags;
++	u32 val;
++
++	if (bit == EN_NONE)
++		return;
++
++	raw_spin_lock_irqsave(&mux->lock, flags);
++	val = readl_relaxed(mux->base + mux->info->ier);
++	if (enable)
++		val |= BIT(bit);
++	else
++		val &= ~BIT(bit);
++	writel_relaxed(val, mux->base + mux->info->ier);
++	raw_spin_unlock_irqrestore(&mux->lock, flags);
++}
++
++static void rtd129x_mux_mask(struct irq_data *d)
++{
++	rtd129x_mux_update_enable(d, false);
++}
++
++static void rtd129x_mux_unmask(struct irq_data *d)
++{
++	rtd129x_mux_update_enable(d, true);
++}
++
++static void rtd129x_mux_ack(struct irq_data *d)
++{
++	struct rtd129x_mux *mux = irq_data_get_irq_chip_data(d);
++
++	/* Bit 0 selects the value to write.  0 clears the selected bits. */
++	writel_relaxed(BIT(d->hwirq) & ~BIT(0), mux->base + mux->info->isr);
++}
++
++static int rtd129x_mux_set_affinity(struct irq_data *d,
++				    const struct cpumask *mask, bool force)
++{
++	/* All inputs share the parent interrupt. */
++	return -EINVAL;
++}
++
++static const struct irq_chip rtd129x_mux_chip = {
++	.name			= "rtd129x-mux",
++	.irq_mask		= rtd129x_mux_mask,
++	.irq_unmask		= rtd129x_mux_unmask,
++	.irq_ack		= rtd129x_mux_ack,
++	.irq_set_affinity	= rtd129x_mux_set_affinity,
++	.flags			= IRQCHIP_SKIP_SET_WAKE,
++};
++
++static void rtd129x_mux_handler(struct irq_desc *desc)
++{
++	struct rtd129x_mux *mux = irq_desc_get_handler_data(desc);
++	struct irq_chip *chip = irq_desc_get_chip(desc);
++	unsigned long pending;
++	unsigned int hwirq;
++	u32 enabled;
++
++	chained_irq_enter(chip, desc);
++
++	enabled = readl_relaxed(mux->base + mux->info->ier);
++	pending = readl_relaxed(mux->base + mux->info->isr) & ~BIT(0);
++
++	for_each_set_bit(hwirq, &pending, RTD129X_MUX_IRQS) {
++		u8 bit = mux->info->enable_bit[hwirq];
++
++		/* The status bits are also set for disabled interrupts. */
++		if (bit == EN_INVAL)
++			continue;
++		if (bit != EN_NONE && !(enabled & BIT(bit)))
++			continue;
++
++		/* Clear the inputs that nobody uses, or they keep firing. */
++		if (generic_handle_domain_irq(mux->domain, hwirq))
++			writel_relaxed(BIT(hwirq), mux->base + mux->info->isr);
++	}
++
++	chained_irq_exit(chip, desc);
++}
++
++static int rtd129x_mux_map(struct irq_domain *d, unsigned int virq,
++			   irq_hw_number_t hwirq)
++{
++	struct rtd129x_mux *mux = d->host_data;
++
++	if (mux->info->enable_bit[hwirq] == EN_INVAL)
++		return -EINVAL;
++
++	irq_set_chip_and_handler(virq, &rtd129x_mux_chip, handle_level_irq);
++	irq_set_chip_data(virq, mux);
++	irq_set_status_flags(virq, IRQ_LEVEL);
++	irq_set_probe(virq);
++
++	return 0;
++}
++
++static const struct irq_domain_ops rtd129x_mux_domain_ops = {
++	.map	= rtd129x_mux_map,
++	.xlate	= irq_domain_xlate_onecell,
++};
++
++static int __init rtd129x_mux_init(struct device_node *node,
++				   const struct rtd129x_mux_info *info)
++{
++	struct rtd129x_mux *mux;
++	int ret;
++
++	mux = kzalloc(sizeof(*mux), GFP_KERNEL);
++	if (!mux)
++		return -ENOMEM;
++
++	mux->info = info;
++	raw_spin_lock_init(&mux->lock);
++
++	/* The registers are scattered over a block that other drivers use. */
++	mux->base = of_iomap(node, 0);
++	if (!mux->base) {
++		ret = -ENXIO;
++		goto err_free;
++	}
++
++	mux->parent_irq = irq_of_parse_and_map(node, 0);
++	if (!mux->parent_irq) {
++		ret = -EINVAL;
++		goto err_unmap;
++	}
++
++	/* Drop what the boot loader has left enabled. */
++	writel_relaxed(0, mux->base + info->ier);
++
++	mux->domain = irq_domain_create_linear(of_fwnode_handle(node),
++					       RTD129X_MUX_IRQS,
++					       &rtd129x_mux_domain_ops, mux);
++	if (!mux->domain) {
++		ret = -ENOMEM;
++		goto err_irq;
++	}
++
++	irq_set_chained_handler_and_data(mux->parent_irq, rtd129x_mux_handler,
++					 mux);
++
++	return 0;
++
++err_irq:
++	irq_dispose_mapping(mux->parent_irq);
++err_unmap:
++	iounmap(mux->base);
++err_free:
++	kfree(mux);
++	pr_err("%pOF: failed to initialise: %d\n", node, ret);
++	return ret;
++}
++
++static int __init rtd1295_misc_mux_init(struct device_node *node,
++					struct device_node *parent)
++{
++	return rtd129x_mux_init(node, &rtd1295_misc_info);
++}
++IRQCHIP_DECLARE(rtd1295_misc_intc, "realtek,rtd1295-misc-intc",
++		rtd1295_misc_mux_init);
++
++static int __init rtd1295_iso_mux_init(struct device_node *node,
++				       struct device_node *parent)
++{
++	return rtd129x_mux_init(node, &rtd1295_iso_info);
++}
++IRQCHIP_DECLARE(rtd1295_iso_intc, "realtek,rtd1295-iso-intc",
++		rtd1295_iso_mux_init);
+-- 
+2.98.0
+

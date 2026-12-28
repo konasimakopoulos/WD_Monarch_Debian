@@ -1,0 +1,8 @@
+#!/bin/sh
+# Keep the files that our U-Boot reads in step with the installed kernels.  Without a mounted
+# boot partition (in a chroot, while an image is built) there is nothing to update.
+if [ -z "${BOOT_DIR:-}" ] && ! mountpoint -q /boot/firmware && ! mountpoint -q /boot; then
+	echo "wd-update-boot: no boot partition is mounted, nothing to update"
+	exit 0
+fi
+exec /usr/sbin/wd-update-boot

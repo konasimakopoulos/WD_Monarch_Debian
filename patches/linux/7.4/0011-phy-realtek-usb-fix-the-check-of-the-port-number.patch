@@ -1,0 +1,44 @@
+From 451cd7e2d68017656c8ee302309701d7f1e54050 Mon Sep 17 00:00:00 2001
+From: wd-monarch port <wd-monarch@localhost>
+Date: Mon, 14 Dec 2026 23:15:56 +0200
+Subject: [PATCH 11/12] phy: realtek: usb: fix the check of the port number
+
+The ports start at 0, so a port number that is equal to the number of PHYs is
+invalid too.  On a controller with more ports than PHYs the driver used the
+array element behind the last one, and crashed with a NULL pointer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/phy/realtek/phy-rtk-usb2.c | 2 +-
+ drivers/phy/realtek/phy-rtk-usb3.c | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/phy/realtek/phy-rtk-usb2.c b/drivers/phy/realtek/phy-rtk-usb2.c
+index 594220d61..4215a03d5 100644
+--- a/drivers/phy/realtek/phy-rtk-usb2.c
++++ b/drivers/phy/realtek/phy-rtk-usb2.c
+@@ -670,7 +670,7 @@ static void rtk_phy_toggle(struct rtk_phy *rtk_phy, bool connect, int port)
+ {
+ 	int index = port;
+ 
+-	if (index > rtk_phy->num_phy) {
++	if (index >= rtk_phy->num_phy) {
+ 		dev_err(rtk_phy->dev, "%s: The port=%d is not in usb phy (num_phy=%d)\n",
+ 			__func__, index, rtk_phy->num_phy);
+ 		return;
+diff --git a/drivers/phy/realtek/phy-rtk-usb3.c b/drivers/phy/realtek/phy-rtk-usb3.c
+index 258373c4f..b39384d58 100644
+--- a/drivers/phy/realtek/phy-rtk-usb3.c
++++ b/drivers/phy/realtek/phy-rtk-usb3.c
+@@ -304,7 +304,7 @@ static void rtk_phy_toggle(struct rtk_phy *rtk_phy, bool connect, int port)
+ {
+ 	int index = port;
+ 
+-	if (index > rtk_phy->num_phy) {
++	if (index >= rtk_phy->num_phy) {
+ 		dev_err(rtk_phy->dev, "%s: The port=%d is not in usb phy (num_phy=%d)\n",
+ 			__func__, index, rtk_phy->num_phy);
+ 		return;
+-- 
+2.98.0
+

@@ -1,0 +1,37 @@
+From 64c96bd2a9594d270bb52eb5bdcc3c8c00b3a5ed Mon Sep 17 00:00:00 2001
+From: wd-monarch port <wd-monarch@localhost>
+Date: Thu, 24 Dec 2026 19:14:08 +0200
+Subject: [PATCH 12/12] phy: realtek: sata: fix the register offsets
+
+The node starts at the MDIO control register (0x9803ff60), but the
+offsets were counted from 0x9803ff00, so the PHY parameters and the
+speed setting were written to the wrong registers and the link never
+came up on real hardware.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/phy/realtek/phy-rtk-sata.c | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/phy/realtek/phy-rtk-sata.c b/drivers/phy/realtek/phy-rtk-sata.c
+index 7b820b729..92fba7bb1 100644
+--- a/drivers/phy/realtek/phy-rtk-sata.c
++++ b/drivers/phy/realtek/phy-rtk-sata.c
+@@ -18,10 +18,11 @@
+ #include <linux/regmap.h>
+ #include <linux/reset.h>
+ 
+-#define SATA_PHY_MDIO_CTRL	0x60
++/* Offsets from the start of the node's registers, 0x9803ff60. */
++#define SATA_PHY_MDIO_CTRL	0x0
+ #define SATA_PHY_MDIO_BUSY	BIT(7)
+-#define SATA_PHY_MDIO_PORT	0x64
+-#define SATA_PHY_SPEED		0x68
++#define SATA_PHY_MDIO_PORT	0x4
++#define SATA_PHY_SPEED		0x8
+ #define SATA_PHY_SPEED_AUTO	0xa	/* up to 6 Gbps */
+ 
+ #define SB2_CHIP_REV		0x204
+-- 
+2.98.0
+

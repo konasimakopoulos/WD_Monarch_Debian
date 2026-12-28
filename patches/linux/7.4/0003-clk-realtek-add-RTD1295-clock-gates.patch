@@ -1,0 +1,436 @@
+From fc8d51c9f0d2c2714ca06d16d07f4bc6ddaadfbb Mon Sep 17 00:00:00 2001
+From: wd-monarch port <wd-monarch@localhost>
+Date: Mon, 14 Dec 2026 22:33:01 +0200
+Subject: [PATCH 03/12] clk: realtek: add RTD1295 clock gates
+
+---
+ drivers/clk/Kconfig                         |   1 +
+ drivers/clk/Makefile                        |   1 +
+ drivers/clk/realtek/Kconfig                 |   9 +
+ drivers/clk/realtek/Makefile                |   2 +
+ drivers/clk/realtek/clk-rtd1295.c           | 289 ++++++++++++++++++++
+ include/dt-bindings/clock/realtek,rtd1295.h |  67 +++++
+ 6 files changed, 369 insertions(+)
+ create mode 100644 drivers/clk/realtek/Kconfig
+ create mode 100644 drivers/clk/realtek/Makefile
+ create mode 100644 drivers/clk/realtek/clk-rtd1295.c
+ create mode 100644 include/dt-bindings/clock/realtek,rtd1295.h
+
+diff --git a/drivers/clk/Kconfig b/drivers/clk/Kconfig
+index f9592fd9e..5b938e8b3 100644
+--- a/drivers/clk/Kconfig
++++ b/drivers/clk/Kconfig
+@@ -526,6 +526,7 @@ source "drivers/clk/nuvoton/Kconfig"
+ source "drivers/clk/pistachio/Kconfig"
+ source "drivers/clk/qcom/Kconfig"
+ source "drivers/clk/ralink/Kconfig"
++source "drivers/clk/realtek/Kconfig"
+ source "drivers/clk/renesas/Kconfig"
+ source "drivers/clk/rockchip/Kconfig"
+ source "drivers/clk/samsung/Kconfig"
+diff --git a/drivers/clk/Makefile b/drivers/clk/Makefile
+index b18af485d..ebe001f7e 100644
+--- a/drivers/clk/Makefile
++++ b/drivers/clk/Makefile
+@@ -154,6 +154,7 @@ obj-$(CONFIG_COMMON_CLK_PISTACHIO)	+= pistachio/
+ obj-$(CONFIG_COMMON_CLK_PXA)		+= pxa/
+ obj-$(CONFIG_COMMON_CLK_QCOM)		+= qcom/
+ obj-y					+= ralink/
++obj-$(CONFIG_ARCH_REALTEK)		+= realtek/
+ obj-y					+= renesas/
+ obj-$(CONFIG_COMMON_CLK_ROCKCHIP)	+= rockchip/
+ obj-$(CONFIG_COMMON_CLK_SAMSUNG)	+= samsung/
+diff --git a/drivers/clk/realtek/Kconfig b/drivers/clk/realtek/Kconfig
+new file mode 100644
+index 000000000..74a13b635
+--- /dev/null
++++ b/drivers/clk/realtek/Kconfig
+@@ -0,0 +1,9 @@
++# SPDX-License-Identifier: GPL-2.0-only
++config CLK_RTD1295
++	bool "Realtek RTD1295 clock gates"
++	depends on ARCH_REALTEK || COMPILE_TEST
++	default ARCH_REALTEK
++	select MFD_SYSCON
++	help
++	  Support for the peripheral clock gates in the CRT and ISO blocks of
++	  the Realtek RTD1293, RTD1295 and RTD1296 SoCs.
+diff --git a/drivers/clk/realtek/Makefile b/drivers/clk/realtek/Makefile
+new file mode 100644
+index 000000000..8b08e1a02
+--- /dev/null
++++ b/drivers/clk/realtek/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_CLK_RTD1295)	+= clk-rtd1295.o
+diff --git a/drivers/clk/realtek/clk-rtd1295.c b/drivers/clk/realtek/clk-rtd1295.c
+new file mode 100644
+index 000000000..12ab23027
+--- /dev/null
++++ b/drivers/clk/realtek/clk-rtd1295.c
+@@ -0,0 +1,289 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Realtek RTD1295 clock gates
++ *
++ * The audio firmware changes the same gate registers in the CRT block.  The
++ * two sides use a hardware semaphore in the SB2 block to share them.
++ *
++ * Based on the RTD1295 clock driver from the Realtek / Western Digital 4.9
++ * kernel.
++ * Copyright (C) 2017-2019 Realtek Semiconductor Corporation
++ * Author: Cheng-Yu Lee <cylee12@realtek.com>
++ */
++
++#include <linux/clk-provider.h>
++#include <linux/mfd/syscon.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/property.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++
++#include <dt-bindings/clock/realtek,rtd1295.h>
++
++#define SB2_SEM_MAX_TRIES	10240
++
++struct rtd1295_gate_desc {
++	const char *name;
++	const char *parent;
++	unsigned long flags;
++	u16 reg;
++	u8 bit;
++	u8 id;
++};
++
++struct rtd1295_clk_desc {
++	const struct rtd1295_gate_desc *gates;
++	unsigned int num_gates;
++	unsigned int num_ids;
++};
++
++struct rtd1295_clk {
++	struct regmap *regmap;
++	struct regmap *sem_regmap;	/* optional hardware semaphore */
++	unsigned int sem_reg;
++	spinlock_t lock;		/* protects the read-modify-write */
++};
++
++struct rtd1295_gate {
++	struct clk_hw hw;
++	struct rtd1295_clk *clk;
++	u16 reg;
++	u8 bit;
++};
++
++#define to_rtd1295_gate(_hw)	container_of(_hw, struct rtd1295_gate, hw)
++
++static bool rtd1295_sem_lock(struct rtd1295_clk *clk)
++{
++	unsigned int i, val;
++
++	if (!clk->sem_regmap)
++		return false;
++
++	/* A read takes the semaphore if it returns a value other than 0. */
++	for (i = 0; i < SB2_SEM_MAX_TRIES; i++) {
++		if (!regmap_read(clk->sem_regmap, clk->sem_reg, &val) && val)
++			return true;
++	}
++
++	/* The other side can be dead.  Go on without it. */
++	pr_warn_once("rtd1295-clk: hardware semaphore timeout\n");
++	return false;
++}
++
++static void rtd1295_gate_set(struct clk_hw *hw, bool enable)
++{
++	struct rtd1295_gate *gate = to_rtd1295_gate(hw);
++	struct rtd1295_clk *clk = gate->clk;
++	unsigned long flags;
++	bool locked;
++
++	spin_lock_irqsave(&clk->lock, flags);
++	locked = rtd1295_sem_lock(clk);
++	regmap_update_bits(clk->regmap, gate->reg, BIT(gate->bit),
++			   enable ? BIT(gate->bit) : 0);
++	if (locked)
++		regmap_write(clk->sem_regmap, clk->sem_reg, 0);
++	spin_unlock_irqrestore(&clk->lock, flags);
++}
++
++static int rtd1295_gate_enable(struct clk_hw *hw)
++{
++	rtd1295_gate_set(hw, true);
++
++	return 0;
++}
++
++static void rtd1295_gate_disable(struct clk_hw *hw)
++{
++	rtd1295_gate_set(hw, false);
++}
++
++static int rtd1295_gate_is_enabled(struct clk_hw *hw)
++{
++	struct rtd1295_gate *gate = to_rtd1295_gate(hw);
++	unsigned int val;
++
++	if (regmap_read(gate->clk->regmap, gate->reg, &val))
++		return 0;
++
++	return !!(val & BIT(gate->bit));
++}
++
++static const struct clk_ops rtd1295_gate_ops = {
++	.enable		= rtd1295_gate_enable,
++	.disable	= rtd1295_gate_disable,
++	.is_enabled	= rtd1295_gate_is_enabled,
++};
++
++/*
++ * Linux has no driver for many of these blocks, and the boot loader or the
++ * audio firmware can use them.  Never switch off a clock that Linux does not
++ * use.
++ */
++#define GATE_FLAGS(_id, _name, _parent, _reg, _bit, _flags)		\
++	{ .id = _id, .name = _name, .parent = _parent, .reg = _reg,	\
++	  .bit = _bit, .flags = (_flags) | CLK_IGNORE_UNUSED }
++#define GATE(_id, _name, _parent, _reg, _bit)				\
++	GATE_FLAGS(_id, _name, _parent, _reg, _bit, 0)
++
++static const struct rtd1295_gate_desc rtd1295_crt_gates[] = {
++	GATE_FLAGS(RTD1295_CLK_EN_MISC, "misc", NULL, 0x0c, 0, CLK_IS_CRITICAL),
++	GATE(RTD1295_CLK_EN_PCIE0, "pcie0", NULL, 0x0c, 1),
++	GATE(RTD1295_CLK_EN_SATA_0, "sata_0", NULL, 0x0c, 2),
++	GATE(RTD1295_CLK_EN_GSPI, "gspi", NULL, 0x0c, 3),
++	GATE(RTD1295_CLK_EN_USB, "usb", NULL, 0x0c, 4),
++	GATE(RTD1295_CLK_EN_SATA_ALIVE_0, "sata_alive_0", NULL, 0x0c, 7),
++	GATE(RTD1295_CLK_EN_HDMI, "hdmi", NULL, 0x0c, 8),
++	GATE(RTD1295_CLK_EN_ETN, "etn", NULL, 0x0c, 9),
++	GATE(RTD1295_CLK_EN_TVE, "tve", NULL, 0x0c, 14),
++	GATE(RTD1295_CLK_EN_VO, "vo", NULL, 0x0c, 15),
++	GATE(RTD1295_CLK_EN_LVDS, "lvds", NULL, 0x0c, 16),
++	GATE(RTD1295_CLK_EN_SE, "se", NULL, 0x0c, 17),
++	GATE(RTD1295_CLK_EN_CP, "cp", NULL, 0x0c, 19),
++	GATE(RTD1295_CLK_EN_MD, "md", NULL, 0x0c, 20),
++	GATE(RTD1295_CLK_EN_TP, "tp", NULL, 0x0c, 21),
++	GATE(RTD1295_CLK_EN_NF, "nf", NULL, 0x0c, 23),
++	GATE(RTD1295_CLK_EN_EMMC, "emmc", NULL, 0x0c, 24),
++	GATE(RTD1295_CLK_EN_CR, "cr", NULL, 0x0c, 25),
++	GATE(RTD1295_CLK_EN_SDIO_IP, "sdio_ip", NULL, 0x0c, 26),
++	GATE(RTD1295_CLK_EN_MIPI, "mipi", NULL, 0x0c, 27),
++	GATE(RTD1295_CLK_EN_EMMC_IP, "emmc_ip", NULL, 0x0c, 28),
++	GATE(RTD1295_CLK_EN_SDIO, "sdio", NULL, 0x0c, 30),
++	GATE(RTD1295_CLK_EN_SD_IP, "sd_ip", NULL, 0x0c, 31),
++	GATE(RTD1295_CLK_EN_NAT, "nat", NULL, 0x10, 0),
++	GATE(RTD1295_CLK_EN_MISC_I2C_5, "i2c5", NULL, 0x10, 1),
++	GATE(RTD1295_CLK_EN_JPEG, "jpeg", NULL, 0x10, 3),
++	GATE(RTD1295_CLK_EN_PCIE1, "pcie1", NULL, 0x10, 5),
++	GATE(RTD1295_CLK_EN_MISC_SC, "sc", "misc", 0x10, 6),
++	GATE(RTD1295_CLK_EN_CBUS_TX, "cbus_tx", NULL, 0x10, 7),
++	GATE(RTD1295_CLK_EN_MISC_RTC, "rtc", NULL, 0x10, 10),
++	GATE(RTD1295_CLK_EN_MISC_I2C_4, "i2c4", "misc", 0x10, 13),
++	GATE(RTD1295_CLK_EN_MISC_I2C_3, "i2c3", "misc", 0x10, 14),
++	GATE(RTD1295_CLK_EN_MISC_I2C_2, "i2c2", "misc", 0x10, 15),
++	GATE(RTD1295_CLK_EN_HDMIRX, "hdmirx", NULL, 0x10, 24),
++	GATE(RTD1295_CLK_EN_SATA_1, "sata_1", NULL, 0x10, 25),
++	GATE(RTD1295_CLK_EN_SATA_ALIVE_1, "sata_alive_1", NULL, 0x10, 26),
++	GATE(RTD1295_CLK_EN_UR2, "ur2", "misc", 0x10, 27),
++	GATE(RTD1295_CLK_EN_UR1, "ur1", "misc", 0x10, 28),
++	GATE(RTD1295_CLK_EN_FAN, "fan", "misc", 0x10, 29),
++	GATE(RTD1295_CLK_EN_LSADC, "lsadc", NULL, 0x450, 2),
++};
++
++static const struct rtd1295_clk_desc rtd1295_crt_desc = {
++	.gates		= rtd1295_crt_gates,
++	.num_gates	= ARRAY_SIZE(rtd1295_crt_gates),
++	.num_ids	= RTD1295_CLK_EN_LSADC + 1,
++};
++
++static const struct rtd1295_gate_desc rtd1295_iso_gates[] = {
++	GATE(RTD1295_ISO_CLK_EN_CEC0, "cec0", NULL, 0x8c, 2),
++	GATE(RTD1295_ISO_CLK_EN_CBUSRX_SYS, "cbusrx_sys", NULL, 0x8c, 3),
++	GATE(RTD1295_ISO_CLK_EN_CBUSTX_SYS, "cbustx_sys", NULL, 0x8c, 4),
++	GATE(RTD1295_ISO_CLK_EN_CBUS_SYS, "cbus_sys", NULL, 0x8c, 5),
++	GATE(RTD1295_ISO_CLK_EN_CBUS_OSC, "cbus_osc", NULL, 0x8c, 6),
++	GATE(RTD1295_ISO_CLK_EN_IR, "ir", NULL, 0x8c, 7),
++	GATE(RTD1295_ISO_CLK_EN_UR0, "ur0", NULL, 0x8c, 8),
++	GATE(RTD1295_ISO_CLK_EN_I2C0, "i2c0", NULL, 0x8c, 9),
++	GATE(RTD1295_ISO_CLK_EN_I2C1, "i2c1", NULL, 0x8c, 10),
++	GATE(RTD1295_ISO_CLK_EN_ETN_250M, "etn_250m", NULL, 0x8c, 11),
++	GATE(RTD1295_ISO_CLK_EN_ETN_SYS, "etn_sys", NULL, 0x8c, 12),
++};
++
++static const struct rtd1295_clk_desc rtd1295_iso_desc = {
++	.gates		= rtd1295_iso_gates,
++	.num_gates	= ARRAY_SIZE(rtd1295_iso_gates),
++	.num_ids	= RTD1295_ISO_CLK_EN_ETN_SYS + 1,
++};
++
++static int rtd1295_clk_probe(struct platform_device *pdev)
++{
++	const struct rtd1295_clk_desc *desc;
++	struct clk_hw_onecell_data *hws;
++	struct device *dev = &pdev->dev;
++	struct rtd1295_gate *gates;
++	struct rtd1295_clk *clk;
++	unsigned int i;
++	int ret;
++
++	desc = device_get_match_data(dev);
++
++	clk = devm_kzalloc(dev, sizeof(*clk), GFP_KERNEL);
++	gates = devm_kcalloc(dev, desc->num_gates, sizeof(*gates), GFP_KERNEL);
++	hws = devm_kzalloc(dev, struct_size(hws, hws, desc->num_ids),
++			   GFP_KERNEL);
++	if (!clk || !gates || !hws)
++		return -ENOMEM;
++
++	spin_lock_init(&clk->lock);
++
++	clk->regmap = syscon_node_to_regmap(dev->parent->of_node);
++	if (IS_ERR(clk->regmap))
++		return dev_err_probe(dev, PTR_ERR(clk->regmap),
++				     "no register map\n");
++
++	if (of_property_present(dev->of_node, "realtek,sb2-semaphore")) {
++		clk->sem_regmap =
++			syscon_regmap_lookup_by_phandle_args(dev->of_node,
++							     "realtek,sb2-semaphore",
++							     1, &clk->sem_reg);
++		if (IS_ERR(clk->sem_regmap))
++			return dev_err_probe(dev, PTR_ERR(clk->sem_regmap),
++					     "no hardware semaphore\n");
++	}
++
++	hws->num = desc->num_ids;
++	for (i = 0; i < desc->num_ids; i++)
++		hws->hws[i] = ERR_PTR(-ENOENT);
++
++	for (i = 0; i < desc->num_gates; i++) {
++		const struct rtd1295_gate_desc *gd = &desc->gates[i];
++		struct clk_init_data init = {
++			.name	= gd->name,
++			.ops	= &rtd1295_gate_ops,
++			.flags	= gd->flags,
++		};
++
++		if (gd->parent) {
++			init.parent_names = &gd->parent;
++			init.num_parents = 1;
++		}
++
++		gates[i].clk = clk;
++		gates[i].reg = gd->reg;
++		gates[i].bit = gd->bit;
++		gates[i].hw.init = &init;
++
++		ret = devm_clk_hw_register(dev, &gates[i].hw);
++		if (ret)
++			return dev_err_probe(dev, ret, "failed to register %s\n",
++					     gd->name);
++
++		hws->hws[gd->id] = &gates[i].hw;
++	}
++
++	return devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get, hws);
++}
++
++static const struct of_device_id rtd1295_clk_of_match[] = {
++	{ .compatible = "realtek,rtd1295-crt-clk", .data = &rtd1295_crt_desc },
++	{ .compatible = "realtek,rtd1295-iso-clk", .data = &rtd1295_iso_desc },
++	{ }
++};
++
++static struct platform_driver rtd1295_clk_driver = {
++	.probe = rtd1295_clk_probe,
++	.driver = {
++		.name = "rtd1295-clk",
++		.of_match_table = rtd1295_clk_of_match,
++		.suppress_bind_attrs = true,
++	},
++};
++
++static int __init rtd1295_clk_init(void)
++{
++	return platform_driver_register(&rtd1295_clk_driver);
++}
++core_initcall(rtd1295_clk_init);
+diff --git a/include/dt-bindings/clock/realtek,rtd1295.h b/include/dt-bindings/clock/realtek,rtd1295.h
+new file mode 100644
+index 000000000..78ef6215d
+--- /dev/null
++++ b/include/dt-bindings/clock/realtek,rtd1295.h
+@@ -0,0 +1,67 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Realtek RTD1295 clock gates
++ *
++ * Copyright (C) 2017 Realtek Semiconductor Corporation
++ */
++#ifndef __DT_BINDINGS_CLOCK_RTD1295_H
++#define __DT_BINDINGS_CLOCK_RTD1295_H
++
++/* CRT block */
++#define RTD1295_CLK_EN_MISC	0
++#define RTD1295_CLK_EN_PCIE0	1
++#define RTD1295_CLK_EN_SATA_0	2
++#define RTD1295_CLK_EN_GSPI	3
++#define RTD1295_CLK_EN_USB	4
++#define RTD1295_CLK_EN_SATA_ALIVE_0	7
++#define RTD1295_CLK_EN_HDMI	8
++#define RTD1295_CLK_EN_ETN	9
++#define RTD1295_CLK_EN_TVE	14
++#define RTD1295_CLK_EN_VO	15
++#define RTD1295_CLK_EN_LVDS	16
++#define RTD1295_CLK_EN_SE	17
++#define RTD1295_CLK_EN_CP	19
++#define RTD1295_CLK_EN_MD	20
++#define RTD1295_CLK_EN_TP	21
++#define RTD1295_CLK_EN_RSA	22
++#define RTD1295_CLK_EN_NF	23
++#define RTD1295_CLK_EN_EMMC	24
++#define RTD1295_CLK_EN_CR	25
++#define RTD1295_CLK_EN_SDIO_IP	26
++#define RTD1295_CLK_EN_MIPI	27
++#define RTD1295_CLK_EN_EMMC_IP	28
++#define RTD1295_CLK_EN_SDIO	30
++#define RTD1295_CLK_EN_SD_IP	31
++#define RTD1295_CLK_EN_NAT	32
++#define RTD1295_CLK_EN_MISC_I2C_5	33
++#define RTD1295_CLK_EN_JPEG	35
++#define RTD1295_CLK_EN_PCIE1	37
++#define RTD1295_CLK_EN_MISC_SC	38
++#define RTD1295_CLK_EN_CBUS_TX	39
++#define RTD1295_CLK_EN_MISC_RTC	42
++#define RTD1295_CLK_EN_MISC_I2C_4	45
++#define RTD1295_CLK_EN_MISC_I2C_3	46
++#define RTD1295_CLK_EN_MISC_I2C_2	47
++#define RTD1295_CLK_EN_MISC_I2C_1	48
++#define RTD1295_CLK_EN_HDMIRX	56
++#define RTD1295_CLK_EN_SATA_1	57
++#define RTD1295_CLK_EN_SATA_ALIVE_1	58
++#define RTD1295_CLK_EN_UR2	59
++#define RTD1295_CLK_EN_UR1	60
++#define RTD1295_CLK_EN_FAN	61
++#define RTD1295_CLK_EN_LSADC	64
++
++/* ISO block */
++#define RTD1295_ISO_CLK_EN_CEC0	2
++#define RTD1295_ISO_CLK_EN_CBUSRX_SYS	3
++#define RTD1295_ISO_CLK_EN_CBUSTX_SYS	4
++#define RTD1295_ISO_CLK_EN_CBUS_SYS	5
++#define RTD1295_ISO_CLK_EN_CBUS_OSC	6
++#define RTD1295_ISO_CLK_EN_IR	7
++#define RTD1295_ISO_CLK_EN_UR0	8
++#define RTD1295_ISO_CLK_EN_I2C0	9
++#define RTD1295_ISO_CLK_EN_I2C1	10
++#define RTD1295_ISO_CLK_EN_ETN_250M	11
++#define RTD1295_ISO_CLK_EN_ETN_SYS	12
++
++#endif
+-- 
+2.98.0
+

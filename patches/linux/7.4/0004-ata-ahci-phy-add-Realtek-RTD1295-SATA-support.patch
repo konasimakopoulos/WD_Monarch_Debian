@@ -1,0 +1,621 @@
+From b05593c1296036b64798929683fd1930adc92186 Mon Sep 17 00:00:00 2001
+From: wd-monarch port <wd-monarch@localhost>
+Date: Mon, 14 Dec 2026 22:34:38 +0200
+Subject: [PATCH 04/12] ata: ahci, phy: add Realtek RTD1295 SATA support
+
+---
+ drivers/ata/Kconfig                |  13 ++
+ drivers/ata/Makefile               |   1 +
+ drivers/ata/ahci_rtk.c             | 252 ++++++++++++++++++++++++++
+ drivers/phy/realtek/Kconfig        |   9 +
+ drivers/phy/realtek/Makefile       |   1 +
+ drivers/phy/realtek/phy-rtk-sata.c | 275 +++++++++++++++++++++++++++++
+ 6 files changed, 551 insertions(+)
+ create mode 100644 drivers/ata/ahci_rtk.c
+ create mode 100644 drivers/phy/realtek/phy-rtk-sata.c
+
+diff --git a/drivers/ata/Kconfig b/drivers/ata/Kconfig
+index 8ef9398b7..ea53f78a5 100644
+--- a/drivers/ata/Kconfig
++++ b/drivers/ata/Kconfig
+@@ -298,6 +298,19 @@ config AHCI_QORIQ
+ 
+ 	  If unsure, say N.
+ 
++config AHCI_RTK
++	bool "Realtek RTD1295 AHCI SATA support"
++	depends on OF
++	depends on ARCH_REALTEK || COMPILE_TEST
++	depends on SATA_AHCI_PLATFORM=y
++	select PHY_RTK_RTD_SATA
++	select SATA_HOST
++	help
++	  This option enables support for the AHCI SATA controller in the
++	  Realtek RTD1293, RTD1295 and RTD1296 SoCs.
++
++	  If unsure, say N.
++
+ config SATA_FSL
+ 	tristate "Freescale 3.0Gbps SATA support"
+ 	depends on FSL_SOC || COMPILE_TEST
+diff --git a/drivers/ata/Makefile b/drivers/ata/Makefile
+index 55b89c09d..ccda9dac2 100644
+--- a/drivers/ata/Makefile
++++ b/drivers/ata/Makefile
+@@ -27,6 +27,7 @@ obj-$(CONFIG_AHCI_SUNXI)	+= ahci_sunxi.o libahci.o libahci_platform.o
+ obj-$(CONFIG_AHCI_ST)		+= ahci_st.o libahci.o libahci_platform.o
+ obj-$(CONFIG_AHCI_TEGRA)	+= ahci_tegra.o libahci.o libahci_platform.o
+ obj-$(CONFIG_AHCI_XGENE)	+= ahci_xgene.o libahci.o libahci_platform.o
++obj-$(CONFIG_AHCI_RTK)		+= ahci_rtk.o libahci.o libahci_platform.o
+ obj-$(CONFIG_AHCI_QORIQ)	+= ahci_qoriq.o libahci.o libahci_platform.o
+ 
+ # SFF w/ custom DMA
+diff --git a/drivers/ata/ahci_rtk.c b/drivers/ata/ahci_rtk.c
+new file mode 100644
+index 000000000..9d01c03c6
+--- /dev/null
++++ b/drivers/ata/ahci_rtk.c
+@@ -0,0 +1,252 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Realtek RTD1295 AHCI SATA driver
++ *
++ * Based on ahci_rtk.c and the libata changes from the Realtek / Western
++ * Digital 4.9 kernel.
++ * Author: Simon Hsu <simon_hsu@realtek.com>
++ */
++
++#include <linux/ahci_platform.h>
++#include <linux/delay.h>
++#include <linux/libata.h>
++#include <linux/module.h>
++#include <linux/phy/phy.h>
++#include <linux/platform_device.h>
++#include <linux/reset.h>
++
++#include "ahci.h"
++
++#define DRV_NAME		"ahci_rtk"
++
++#define RTK_AHCI_RX_ERR_SEL	0xf20
++#define RTK_AHCI_RX_ERR_MAC	0x3c300
++
++#define RTK_AHCI_LINK_TRIES	10
++
++struct ahci_rtk_priv {
++	unsigned long powered;	/* bitmap of the ports with a running PHY */
++};
++
++/*
++ * The PHY can only be powered on when the host has already released
++ * COMRESET.  So do one COMRESET without a PHY first.
++ */
++static int ahci_rtk_phy_start(struct ata_link *link)
++{
++	struct ata_port *ap = link->ap;
++	struct ahci_host_priv *hpriv = ap->host->private_data;
++	struct ahci_rtk_priv *priv = hpriv->plat_data;
++	u32 scontrol;
++	int rc;
++
++	if (test_bit(ap->port_no, &priv->powered))
++		return 0;
++
++	rc = sata_scr_read(link, SCR_CONTROL, &scontrol);
++	if (rc)
++		return rc;
++
++	scontrol = (scontrol & 0x0f0) | 0x301;
++	rc = sata_scr_write_flush(link, SCR_CONTROL, scontrol);
++	if (rc)
++		return rc;
++	ata_msleep(ap, 1);
++
++	scontrol = (scontrol & 0x0f0) | 0x300;
++	rc = sata_scr_write_flush(link, SCR_CONTROL, scontrol);
++	if (rc)
++		return rc;
++	ata_msleep(ap, 200);
++
++	rc = phy_power_on(hpriv->phys[ap->port_no]);
++	if (rc)
++		return rc;
++	ata_msleep(ap, 20);
++
++	set_bit(ap->port_no, &priv->powered);
++
++	return 0;
++}
++
++/* The link does not always come up on the first COMRESET. */
++static int ahci_rtk_hardreset(struct ata_link *link, unsigned int *class,
++			      unsigned long deadline)
++{
++	bool online;
++	int rc, i;
++
++	rc = ahci_rtk_phy_start(link);
++	if (rc)
++		return rc;
++
++	for (i = 0; i < RTK_AHCI_LINK_TRIES; i++) {
++		u32 sstatus;
++
++		rc = ahci_do_hardreset(link, class, deadline, &online);
++		if (online || time_after(jiffies, deadline))
++			break;
++
++		/* A reset does not help if the PHY has been disabled. */
++		if (sata_scr_read(link, SCR_STATUS, &sstatus) ||
++		    (sstatus & 0xf) == 4)
++			break;
++	}
++
++	if (i && online)
++		ata_link_info(link, "link is up after %d retries\n", i);
++
++	return rc;
++}
++
++static int ahci_rtk_phys_init(struct ahci_host_priv *hpriv)
++{
++	int rc, i;
++
++	for (i = 0; i < hpriv->nports; i++) {
++		if (ahci_ignore_port(hpriv, i))
++			continue;
++
++		rc = phy_init(hpriv->phys[i]);
++		if (rc)
++			goto err;
++	}
++
++	return 0;
++
++err:
++	while (--i >= 0) {
++		if (!ahci_ignore_port(hpriv, i))
++			phy_exit(hpriv->phys[i]);
++	}
++	return rc;
++}
++
++static void ahci_rtk_phys_exit(struct ahci_host_priv *hpriv)
++{
++	struct ahci_rtk_priv *priv = hpriv->plat_data;
++	int i;
++
++	for (i = 0; i < hpriv->nports; i++) {
++		if (ahci_ignore_port(hpriv, i))
++			continue;
++
++		if (test_and_clear_bit(i, &priv->powered))
++			phy_power_off(hpriv->phys[i]);
++		phy_exit(hpriv->phys[i]);
++	}
++}
++
++static void ahci_rtk_host_stop(struct ata_host *host)
++{
++	struct ahci_host_priv *hpriv = host->private_data;
++
++	ahci_rtk_phys_exit(hpriv);
++	ahci_platform_disable_clks(hpriv);
++	ahci_platform_disable_regulators(hpriv);
++}
++
++static struct ata_port_operations ahci_rtk_port_ops = {
++	.inherits		= &ahci_platform_ops,
++	.reset.hardreset	= ahci_rtk_hardreset,
++	.host_stop		= ahci_rtk_host_stop,
++};
++
++static const struct ata_port_info ahci_rtk_port_info = {
++	.flags		= AHCI_FLAG_COMMON,
++	.pio_mask	= ATA_PIO4,
++	.udma_mask	= ATA_UDMA6,
++	.port_ops	= &ahci_rtk_port_ops,
++};
++
++static const struct scsi_host_template ahci_rtk_sht = {
++	AHCI_SHT(DRV_NAME),
++};
++
++static int ahci_rtk_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct ahci_host_priv *hpriv;
++	struct reset_control *rsts;
++	struct ahci_rtk_priv *priv;
++	int rc;
++
++	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
++
++	hpriv = ahci_platform_get_resources(pdev, 0);
++	if (IS_ERR(hpriv))
++		return PTR_ERR(hpriv);
++	hpriv->plat_data = priv;
++
++	rsts = devm_reset_control_array_get_exclusive(dev);
++	if (IS_ERR(rsts))
++		return dev_err_probe(dev, PTR_ERR(rsts), "no resets\n");
++
++	/* This also powers the disk. */
++	rc = ahci_platform_enable_regulators(hpriv);
++	if (rc)
++		return rc;
++
++	rc = reset_control_assert(rsts);
++	if (rc)
++		goto err_regulators;
++	udelay(10);
++	rc = reset_control_deassert(rsts);
++	if (rc)
++		goto err_regulators;
++
++	rc = ahci_platform_enable_clks(hpriv);
++	if (rc)
++		goto err_resets;
++
++	rc = ahci_rtk_phys_init(hpriv);
++	if (rc)
++		goto err_clks;
++
++	writel(RTK_AHCI_RX_ERR_MAC, hpriv->mmio + RTK_AHCI_RX_ERR_SEL);
++
++	/* The reset clears the register of the implemented ports. */
++	writel(readl(hpriv->mmio + HOST_PORTS_IMPL) | hpriv->mask_port_map,
++	       hpriv->mmio + HOST_PORTS_IMPL);
++
++	rc = ahci_platform_init_host(pdev, hpriv, &ahci_rtk_port_info,
++				     &ahci_rtk_sht);
++	if (rc)
++		goto err_phys;
++
++	return 0;
++
++err_phys:
++	ahci_rtk_phys_exit(hpriv);
++err_clks:
++	ahci_platform_disable_clks(hpriv);
++err_resets:
++	reset_control_assert(rsts);
++err_regulators:
++	ahci_platform_disable_regulators(hpriv);
++	return rc;
++}
++
++static const struct of_device_id ahci_rtk_of_match[] = {
++	{ .compatible = "realtek,rtd1295-ahci" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ahci_rtk_of_match);
++
++static struct platform_driver ahci_rtk_driver = {
++	.probe		= ahci_rtk_probe,
++	.shutdown	= ahci_platform_shutdown,
++	.driver = {
++		.name		= DRV_NAME,
++		.of_match_table	= ahci_rtk_of_match,
++		/* The PHY start sequence has no way back. */
++		.suppress_bind_attrs = true,
++	},
++};
++builtin_platform_driver(ahci_rtk_driver);
++
++MODULE_DESCRIPTION("Realtek RTD1295 AHCI SATA driver");
++MODULE_AUTHOR("Simon Hsu <simon_hsu@realtek.com>");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/phy/realtek/Kconfig b/drivers/phy/realtek/Kconfig
+index 75ac7e7c3..4999e2464 100644
+--- a/drivers/phy/realtek/Kconfig
++++ b/drivers/phy/realtek/Kconfig
+@@ -29,4 +29,13 @@ config PHY_RTK_RTD_USB3PHY
+ 	  DWC3 USB IP. This driver will do the PHY initialization
+ 	  of the parameters.
+ 
++config PHY_RTK_RTD_SATA
++	tristate "Realtek RTD1295 SATA PHY Driver"
++	depends on OF && HAS_IOMEM
++	select GENERIC_PHY
++	select MFD_SYSCON
++	help
++	  Enable this to support the SATA PHY of the Realtek RTD1293, RTD1295
++	  and RTD1296 SoCs.
++
+ endif # ARCH_REALTEK || COMPILE_TEST
+diff --git a/drivers/phy/realtek/Makefile b/drivers/phy/realtek/Makefile
+index ed7b47ff8..f29891374 100644
+--- a/drivers/phy/realtek/Makefile
++++ b/drivers/phy/realtek/Makefile
+@@ -1,3 +1,4 @@
+ # SPDX-License-Identifier: GPL-2.0
+ obj-$(CONFIG_PHY_RTK_RTD_USB2PHY)	+= phy-rtk-usb2.o
+ obj-$(CONFIG_PHY_RTK_RTD_USB3PHY)	+= phy-rtk-usb3.o
++obj-$(CONFIG_PHY_RTK_RTD_SATA)		+= phy-rtk-sata.o
+diff --git a/drivers/phy/realtek/phy-rtk-sata.c b/drivers/phy/realtek/phy-rtk-sata.c
+new file mode 100644
+index 000000000..7b820b729
+--- /dev/null
++++ b/drivers/phy/realtek/phy-rtk-sata.c
+@@ -0,0 +1,275 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Realtek RTD1295 SATA PHY driver
++ *
++ * Based on phy-rtk-sata.c from the Realtek / Western Digital 4.9 kernel.
++ * Author: Simon HSU <simon_hsu@realtek.com>
++ */
++
++#include <linux/bits.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/mfd/syscon.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/phy/phy.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/reset.h>
++
++#define SATA_PHY_MDIO_CTRL	0x60
++#define SATA_PHY_MDIO_BUSY	BIT(7)
++#define SATA_PHY_MDIO_PORT	0x64
++#define SATA_PHY_SPEED		0x68
++#define SATA_PHY_SPEED_AUTO	0xa	/* up to 6 Gbps */
++
++#define SB2_CHIP_REV		0x204
++#define SB2_CHIP_REV_B00	0x00020000
++#define SB2_SATA_PHY_CTRL	0x980
++
++#define RTD1295_SATA_PORTS	2
++
++struct rtk_sata_phy_port {
++	struct phy *phy;
++	struct reset_control *power_rst;
++	unsigned int index;
++	const u32 *params;
++	unsigned int num_params;
++};
++
++struct rtk_sata_phy {
++	struct device *dev;
++	void __iomem *base;
++	struct regmap *sb2;
++	bool is_b00;
++	struct rtk_sata_phy_port ports[RTD1295_SATA_PORTS];
++};
++
++/*
++ * Each value is one write to the MDIO control register:  the data is in the
++ * upper half and the register address is in bits 15:8.  Each parameter is
++ * written three times, for the 1.5, 3 and 6 Gbps register pages.
++ */
++static const u32 rtd1295_default_params[] = {
++	0x00001111, 0x00005111, 0x00009111,
++	0x336a0511, 0x336a4511, 0x336a8511,
++	0xe0700111, 0xe05c4111, 0xe04a8111,
++	0x00150611, 0x00154611, 0x00158611,
++	0xc6000a11, 0xc6004a11, 0xc6008a11,
++	0x70000211, 0x70004211, 0x70008211,
++	0xc6600a11, 0xc6604a11, 0xc6608a11,
++	0x20041911, 0x20045911, 0x20049911,
++	0x94aa2011, 0x94aa6011, 0x94aaa011,
++	0x17171511, 0x17175511, 0x17179511,
++	0x07701611, 0x07705611, 0x07709611,
++	0x40002a11, 0x40006a11, 0x4000aa11,
++	0x29001011, 0x29005011, 0x29009011,
++	0x40000c11, 0x40004c11, 0x40008c11,
++	0x00271711, 0x00275711, 0x00279711,
++	/* TX driving, 786 mV maximum */
++	0x94aa2011, 0x94aa6011, 0x94aaa011,
++	0x88aa2111, 0x88aa6111, 0x88aaa111,
++	/* RX sensitivity */
++	0x42100911, 0x42104911, 0x42108911,
++	0x276f0311, 0x276d4311, 0x276d8311,
++};
++
++static const u32 rtd1295_ssc_off_params[] = {
++	0x538e0411, 0x538e4411, 0x538e8411,
++};
++
++static const u32 rtd1295_b00_clk_delay_params[] = {
++	0x7c002a11, 0x7c006a11, 0x7c00aa11,
++};
++
++static void rtk_sata_phy_write(struct rtk_sata_phy *rphy, u32 val)
++{
++	void __iomem *reg = rphy->base + SATA_PHY_MDIO_CTRL;
++	u32 tmp;
++
++	if (readl_poll_timeout(reg, tmp, !(tmp & SATA_PHY_MDIO_BUSY), 10, 1000))
++		dev_warn_once(rphy->dev, "MDIO is busy\n");
++
++	writel(val, reg);
++}
++
++static void rtk_sata_phy_write_table(struct rtk_sata_phy *rphy,
++				     const u32 *table, unsigned int num)
++{
++	while (num--)
++		rtk_sata_phy_write(rphy, *table++);
++}
++
++static int rtk_sata_phy_init(struct phy *phy)
++{
++	struct rtk_sata_phy_port *port = phy_get_drvdata(phy);
++	struct rtk_sata_phy *rphy = dev_get_drvdata(phy->dev.parent);
++
++	writel(port->index, rphy->base + SATA_PHY_MDIO_PORT);
++
++	rtk_sata_phy_write_table(rphy, port->params, port->num_params);
++	rtk_sata_phy_write_table(rphy, rtd1295_ssc_off_params,
++				 ARRAY_SIZE(rtd1295_ssc_off_params));
++	if (rphy->is_b00)
++		rtk_sata_phy_write_table(rphy, rtd1295_b00_clk_delay_params,
++					 ARRAY_SIZE(rtd1295_b00_clk_delay_params));
++
++	writel(SATA_PHY_SPEED_AUTO, rphy->base + SATA_PHY_SPEED);
++
++	return 0;
++}
++
++static int rtk_sata_phy_power_on(struct phy *phy)
++{
++	struct rtk_sata_phy_port *port = phy_get_drvdata(phy);
++	struct rtk_sata_phy *rphy = dev_get_drvdata(phy->dev.parent);
++	u32 bits;
++	int ret;
++
++	ret = reset_control_deassert(port->power_rst);
++	if (ret)
++		return ret;
++
++	if (port->index == 0)
++		bits = BIT(0) | BIT(2) | BIT(4) | BIT(8);
++	else
++		bits = BIT(1) | BIT(3) | BIT(5);
++
++	return regmap_update_bits(rphy->sb2, SB2_SATA_PHY_CTRL, bits, bits);
++}
++
++static int rtk_sata_phy_power_off(struct phy *phy)
++{
++	struct rtk_sata_phy_port *port = phy_get_drvdata(phy);
++
++	return reset_control_assert(port->power_rst);
++}
++
++static const struct phy_ops rtk_sata_phy_ops = {
++	.init		= rtk_sata_phy_init,
++	.power_on	= rtk_sata_phy_power_on,
++	.power_off	= rtk_sata_phy_power_off,
++	.owner		= THIS_MODULE,
++};
++
++static struct phy *rtk_sata_phy_xlate(struct device *dev,
++				      const struct of_phandle_args *args)
++{
++	struct rtk_sata_phy *rphy = dev_get_drvdata(dev);
++
++	if (args->args_count != 1 || args->args[0] >= RTD1295_SATA_PORTS ||
++	    !rphy->ports[args->args[0]].phy)
++		return ERR_PTR(-ENODEV);
++
++	return rphy->ports[args->args[0]].phy;
++}
++
++static int rtk_sata_phy_get_params(struct device *dev, struct device_node *np,
++				   struct rtk_sata_phy_port *port)
++{
++	int num = of_property_count_u32_elems(np, "realtek,phy-params");
++	u32 *params;
++
++	if (num == -EINVAL) {
++		port->params = rtd1295_default_params;
++		port->num_params = ARRAY_SIZE(rtd1295_default_params);
++		return 0;
++	}
++	if (num <= 0)
++		return -EINVAL;
++
++	params = devm_kcalloc(dev, num, sizeof(*params), GFP_KERNEL);
++	if (!params)
++		return -ENOMEM;
++
++	port->params = params;
++	port->num_params = num;
++
++	return of_property_read_u32_array(np, "realtek,phy-params", params, num);
++}
++
++static int rtk_sata_phy_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct phy_provider *provider;
++	struct rtk_sata_phy *rphy;
++	u32 rev;
++	int ret;
++
++	rphy = devm_kzalloc(dev, sizeof(*rphy), GFP_KERNEL);
++	if (!rphy)
++		return -ENOMEM;
++
++	rphy->dev = dev;
++	platform_set_drvdata(pdev, rphy);
++
++	rphy->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(rphy->base))
++		return PTR_ERR(rphy->base);
++
++	rphy->sb2 = syscon_regmap_lookup_by_phandle(dev->of_node, "realtek,sb2");
++	if (IS_ERR(rphy->sb2))
++		return dev_err_probe(dev, PTR_ERR(rphy->sb2), "no SB2 syscon\n");
++
++	ret = regmap_read(rphy->sb2, SB2_CHIP_REV, &rev);
++	if (ret)
++		return ret;
++	rphy->is_b00 = rev == SB2_CHIP_REV_B00;
++
++	for_each_available_child_of_node_scoped(dev->of_node, child) {
++		struct rtk_sata_phy_port *port;
++		u32 index;
++
++		ret = of_property_read_u32(child, "reg", &index);
++		if (ret || index >= RTD1295_SATA_PORTS)
++			return dev_err_probe(dev, -EINVAL, "%pOF: bad reg\n",
++					     child);
++
++		port = &rphy->ports[index];
++		port->index = index;
++
++		ret = rtk_sata_phy_get_params(dev, child, port);
++		if (ret)
++			return dev_err_probe(dev, ret, "%pOF: bad parameters\n",
++					     child);
++
++		port->power_rst =
++			devm_reset_control_get_exclusive(dev, index ? "port1" : "port0");
++		if (IS_ERR(port->power_rst))
++			return dev_err_probe(dev, PTR_ERR(port->power_rst),
++					     "%pOF: no reset\n", child);
++
++		/* The PHY must be off until the parameters are set. */
++		reset_control_assert(port->power_rst);
++
++		port->phy = devm_phy_create(dev, child, &rtk_sata_phy_ops);
++		if (IS_ERR(port->phy))
++			return PTR_ERR(port->phy);
++
++		phy_set_drvdata(port->phy, port);
++	}
++
++	provider = devm_of_phy_provider_register(dev, rtk_sata_phy_xlate);
++
++	return PTR_ERR_OR_ZERO(provider);
++}
++
++static const struct of_device_id rtk_sata_phy_of_match[] = {
++	{ .compatible = "realtek,rtd1295-sata-phy" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, rtk_sata_phy_of_match);
++
++static struct platform_driver rtk_sata_phy_driver = {
++	.probe	= rtk_sata_phy_probe,
++	.driver	= {
++		.name		= "phy-rtk-sata",
++		.of_match_table	= rtk_sata_phy_of_match,
++	},
++};
++module_platform_driver(rtk_sata_phy_driver);
++
++MODULE_DESCRIPTION("Realtek RTD1295 SATA PHY driver");
++MODULE_AUTHOR("Simon HSU <simon_hsu@realtek.com>");
++MODULE_LICENSE("GPL");
+-- 
+2.98.0
+

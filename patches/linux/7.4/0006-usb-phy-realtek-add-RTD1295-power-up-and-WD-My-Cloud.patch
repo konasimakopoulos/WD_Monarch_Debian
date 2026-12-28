@@ -1,0 +1,215 @@
+From 212817059eb40af86a8c972823d3a39cf82e4883 Mon Sep 17 00:00:00 2001
+From: wd-monarch port <wd-monarch@localhost>
+Date: Mon, 14 Dec 2026 22:36:36 +0200
+Subject: [PATCH 06/12] usb, phy: realtek: add RTD1295 power-up and WD My Cloud
+ Home tuning
+
+Also fix the address of the first USB3 PHY parameter of the RTD1295.
+---
+ drivers/phy/realtek/phy-rtk-usb2.c | 39 ++++++++++++++
+ drivers/phy/realtek/phy-rtk-usb3.c |  2 +-
+ drivers/usb/dwc3/dwc3-rtk.c        | 85 ++++++++++++++++++++++++++++++
+ 3 files changed, 125 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/phy/realtek/phy-rtk-usb2.c b/drivers/phy/realtek/phy-rtk-usb2.c
+index 248550ef9..594220d61 100644
+--- a/drivers/phy/realtek/phy-rtk-usb2.c
++++ b/drivers/phy/realtek/phy-rtk-usb2.c
+@@ -1087,6 +1087,44 @@ static const struct phy_cfg rtd1295_phy_cfg = {
+ 	.is_double_sensitivity_mode = false,
+ };
+ 
++/* Tuned for the single USB 3.0 port of the WD My Cloud Home */
++static const struct phy_cfg wd_monarch_phy_cfg = {
++	.page0_size = MAX_USB_PHY_PAGE0_DATA_SIZE,
++	.page0 = { [0] = {0xe0, 0xe0},
++		   [1] = {0xe1, 0x30},
++		   [2] = {0xe2, 0x3a},
++		   [3] = {0xe3, 0x8d},
++		   [4] = {0xe4, 0x68},
++		   [5] = {0xe5, 0x65},
++		   [6] = {0xe6, 0x91},
++		   [7] = {0xe7, 0x81},
++		  [13] = {0xf5, 0x81}, },
++	.page1_size = 8,
++	.page1 = { [0] = {0xe0, 0x25},
++		   [1] = {0xe1, 0xef},
++		   [2] = {0xe2, 0x60},
++		   [3] = {0xe3, 0x00},
++		   [4] = {0xe4, 0x00},
++		   [5] = {0xe5, 0x0f},
++		   [6] = {0xe6, 0x18},
++		   [7] = {0xe7, 0xe3}, },
++	.page2_size = 0,
++	.page2 = { /* no parameter */ },
++	.num_phy = 1,
++	.check_efuse = false,
++	.check_efuse_version = CHECK_EFUSE_V1,
++	.efuse_dc_driving_rate = 1,
++	.dc_driving_mask = 0xf,
++	.efuse_dc_disconnect_rate = EFUS_USB_DC_DIS_RATE,
++	.dc_disconnect_mask = 0xf,
++	.usb_dc_disconnect_at_page0 = true,
++	.do_toggle = true,
++	.do_toggle_driving = false,
++	.driving_updated_for_dev_dis = 0xf,
++	.use_default_parameter = false,
++	.is_double_sensitivity_mode = false,
++};
++
+ static const struct phy_cfg rtd1395_phy_cfg = {
+ 	.page0_size = MAX_USB_PHY_PAGE0_DATA_SIZE,
+ 	.page0 = { [4] = {0xe4, 0xac},
+@@ -1286,6 +1324,7 @@ static const struct phy_cfg rtd1315e_phy_cfg = {
+ 
+ static const struct of_device_id usbphy_rtk_dt_match[] = {
+ 	{ .compatible = "realtek,rtd1295-usb2phy", .data = &rtd1295_phy_cfg },
++	{ .compatible = "wd,monarch-usb2phy", .data = &wd_monarch_phy_cfg },
+ 	{ .compatible = "realtek,rtd1312c-usb2phy", .data = &rtd1312c_phy_cfg },
+ 	{ .compatible = "realtek,rtd1315e-usb2phy", .data = &rtd1315e_phy_cfg },
+ 	{ .compatible = "realtek,rtd1319-usb2phy", .data = &rtd1319_phy_cfg },
+diff --git a/drivers/phy/realtek/phy-rtk-usb3.c b/drivers/phy/realtek/phy-rtk-usb3.c
+index cce453686..258373c4f 100644
+--- a/drivers/phy/realtek/phy-rtk-usb3.c
++++ b/drivers/phy/realtek/phy-rtk-usb3.c
+@@ -615,7 +615,7 @@ static void rtk_usb3phy_remove(struct platform_device *pdev)
+ 
+ static const struct phy_cfg rtd1295_phy_cfg = {
+ 	.param_size = MAX_USB_PHY_DATA_SIZE,
+-	.param = {  [0] = {0x01, 0x4008},  [1] = {0x01, 0xe046},
++	.param = {  [0] = {0x00, 0x4008},  [1] = {0x01, 0xe046},
+ 		    [2] = {0x02, 0x6046},  [3] = {0x03, 0x2779},
+ 		    [4] = {0x04, 0x72f5},  [5] = {0x05, 0x2ad3},
+ 		    [6] = {0x06, 0x000e},  [7] = {0x07, 0x2e00},
+diff --git a/drivers/usb/dwc3/dwc3-rtk.c b/drivers/usb/dwc3/dwc3-rtk.c
+index 56c53e0c0..c3bcec01d 100644
+--- a/drivers/usb/dwc3/dwc3-rtk.c
++++ b/drivers/usb/dwc3/dwc3-rtk.c
+@@ -7,11 +7,16 @@
+  */
+ 
+ #include <linux/cleanup.h>
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/mfd/syscon.h>
+ #include <linux/module.h>
+ #include <linux/kernel.h>
+ #include <linux/platform_device.h>
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
++#include <linux/regmap.h>
++#include <linux/reset.h>
+ #include <linux/suspend.h>
+ #include <linux/sys_soc.h>
+ #include <linux/usb/otg.h>
+@@ -50,6 +55,12 @@
+ #define USB_DBUS_PWR_CTRL_REG 0x0
+ #define DBUS_PWR_CTRL_EN BIT(0)
+ 
++/* RTD1295 power control of USB port 0, in the ISO block */
++#define RTD1295_ISO_USB_P0_SRAM_PWR4 0xf80
++#define RTD1295_ISO_USB_P0_CTRL 0xfb0
++#define RTD1295_ISO_USB_P0_PHY_PWR (BIT(0) | BIT(4) | BIT(6))
++#define RTD1295_ISO_USB_P0_ISOLATION (BIT(8) | BIT(9))
++
+ struct dwc3_rtk {
+ 	struct device *dev;
+ 	void __iomem *regs;
+@@ -268,6 +279,72 @@ static int dwc3_rtk_init(struct dwc3_rtk *rtk)
+ 	return 0;
+ }
+ 
++static void dwc3_rtk_clk_disable(void *data)
++{
++	clk_disable_unprepare(data);
++}
++
++/*
++ * The boot loader of some RTD1295 devices leaves USB off.  Switch on the power,
++ * the resets and the clock in the order that the SoC needs.
++ */
++static int dwc3_rtk_rtd1295_power_on(struct dwc3_rtk *rtk)
++{
++	struct device *dev = rtk->dev;
++	struct reset_control *rst_core, *rst_phy, *rst_phy_pow, *rst_mdio;
++	struct regmap *iso;
++	struct clk *clk;
++	int ret;
++
++	iso = syscon_regmap_lookup_by_phandle(dev->of_node, "realtek,iso");
++	if (IS_ERR(iso))
++		return dev_err_probe(dev, PTR_ERR(iso), "no ISO syscon\n");
++
++	clk = devm_clk_get(dev, NULL);
++	if (IS_ERR(clk))
++		return dev_err_probe(dev, PTR_ERR(clk), "no clock\n");
++
++	rst_core = devm_reset_control_get_exclusive(dev, "core");
++	rst_phy = devm_reset_control_get_exclusive(dev, "phy");
++	rst_phy_pow = devm_reset_control_get_exclusive(dev, "phy-power");
++	rst_mdio = devm_reset_control_get_exclusive(dev, "mdio");
++	if (IS_ERR(rst_core) || IS_ERR(rst_phy) || IS_ERR(rst_phy_pow) ||
++	    IS_ERR(rst_mdio)) {
++		ret = PTR_ERR_OR_ZERO(rst_core) ?: PTR_ERR_OR_ZERO(rst_phy) ?:
++		      PTR_ERR_OR_ZERO(rst_phy_pow) ?: PTR_ERR_OR_ZERO(rst_mdio);
++		return dev_err_probe(dev, ret, "missing resets\n");
++	}
++
++	reset_control_assert(rst_core);
++	reset_control_assert(rst_phy);
++	reset_control_assert(rst_phy_pow);
++	reset_control_assert(rst_mdio);
++
++	regmap_set_bits(iso, RTD1295_ISO_USB_P0_CTRL, RTD1295_ISO_USB_P0_PHY_PWR);
++	regmap_write(iso, RTD1295_ISO_USB_P0_SRAM_PWR4, 0xf00);
++	regmap_clear_bits(iso, RTD1295_ISO_USB_P0_CTRL,
++			  RTD1295_ISO_USB_P0_ISOLATION);
++
++	reset_control_deassert(rst_phy);
++	reset_control_deassert(rst_phy_pow);
++	usleep_range(300, 400);
++
++	/* The resets of the MDIO bus and the core need a running clock once. */
++	ret = clk_prepare_enable(clk);
++	if (ret)
++		return ret;
++	clk_disable_unprepare(clk);
++
++	reset_control_deassert(rst_mdio);
++	reset_control_deassert(rst_core);
++
++	ret = clk_prepare_enable(clk);
++	if (ret)
++		return ret;
++
++	return devm_add_action_or_reset(dev, dwc3_rtk_clk_disable, clk);
++}
++
+ static int dwc3_rtk_probe_dwc3_core(struct dwc3_rtk *rtk)
+ {
+ 	struct device *dev = rtk->dev;
+@@ -381,6 +458,13 @@ static int dwc3_rtk_probe(struct platform_device *pdev)
+ 			return PTR_ERR(rtk->pm_base);
+ 	}
+ 
++	if (of_device_is_compatible(dev->of_node, "realtek,rtd1295-dwc3")) {
++		int ret = dwc3_rtk_rtd1295_power_on(rtk);
++
++		if (ret)
++			return ret;
++	}
++
+ 	return dwc3_rtk_probe_dwc3_core(rtk);
+ }
+ 
+@@ -404,6 +488,7 @@ static void dwc3_rtk_shutdown(struct platform_device *pdev)
+ 
+ static const struct of_device_id rtk_dwc3_match[] = {
+ 	{ .compatible = "realtek,rtd-dwc3" },
++	{ .compatible = "realtek,rtd1295-dwc3" },
+ 	{},
+ };
+ MODULE_DEVICE_TABLE(of, rtk_dwc3_match);
+-- 
+2.98.0
+
